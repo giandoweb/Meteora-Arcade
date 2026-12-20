@@ -23,7 +23,9 @@ import {
   TRIPLE_CANNON_DURATION_SEC,
 } from './game/types';
 
-const BACKDROP_URL = '/src/assets/images/orbital_backdrop_1797797777713.jpg';
+import backdropImg from './assets/images/orbital_backdrop_1797797777713.jpg';
+
+const BACKDROP_URL = backdropImg;
 
 function readInitialHighScore(): number {
   try {
