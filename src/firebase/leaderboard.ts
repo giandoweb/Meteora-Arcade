@@ -18,6 +18,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './config';
+import { STORAGE_KEYS } from '../game/types';
 
 export const LEADERBOARD_COLLECTION = 'leaderboard';
 
@@ -106,15 +107,61 @@ export function validatePlayerName(raw: string): {
 }
 
 export type RegisterResult =
-  | { status: 'ok'; player: PlayerIdentity }
+  | { status: 'ok'; player: PlayerIdentity; returning: boolean }
   | { status: 'taken'; error: string }
   | { status: 'invalid'; error: string }
   | { status: 'error'; error: string };
+
+export function getSavedDevicePlayers(): PlayerIdentity[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.savedPlayers);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PlayerIdentity =>
+        item &&
+        typeof item.playerKey === 'string' &&
+        item.playerKey.length >= 2 &&
+        typeof item.displayName === 'string' &&
+        item.displayName.length >= 2
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function rememberDevicePlayer(player: PlayerIdentity): PlayerIdentity[] {
+  const existing = getSavedDevicePlayers().filter(
+    (p) => p.playerKey !== player.playerKey
+  );
+  const updated = [player, ...existing].slice(0, 8);
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.savedPlayers, JSON.stringify(updated));
+    window.localStorage.setItem(STORAGE_KEYS.player, JSON.stringify(player));
+  } catch {
+    // Ignore storage errors
+  }
+  return updated;
+}
 
 export async function registerPlayerName(rawName: string): Promise<RegisterResult> {
   const check = validatePlayerName(rawName);
   if (!check.valid) {
     return { status: 'invalid', error: check.error ?? 'Nome non valido.' };
+  }
+
+  // First check if this exact name was already registered on THIS device!
+  const localMatch = getSavedDevicePlayers().find(
+    (p) => p.playerKey === check.playerKey
+  );
+  if (localMatch) {
+    rememberDevicePlayer(localMatch);
+    return {
+      status: 'ok',
+      player: localMatch,
+      returning: true,
+    };
   }
 
   const path = `${LEADERBOARD_COLLECTION}/${check.playerKey}`;
@@ -125,7 +172,8 @@ export async function registerPlayerName(rawName: string): Promise<RegisterResul
     if (existingSnap.exists()) {
       return {
         status: 'taken',
-        error: 'Questo nome è già registrato. Scegline uno diverso.',
+        error:
+          'Questo nome è già usato da un altro giocatore. Scegline uno diverso.',
       };
     }
 
@@ -139,12 +187,16 @@ export async function registerPlayerName(rawName: string): Promise<RegisterResul
       updatedAt: serverTimestamp(),
     });
 
+    const player: PlayerIdentity = {
+      playerKey: check.playerKey,
+      displayName: check.displayName,
+    };
+    rememberDevicePlayer(player);
+
     return {
       status: 'ok',
-      player: {
-        playerKey: check.playerKey,
-        displayName: check.displayName,
-      },
+      player,
+      returning: false,
     };
   } catch (error) {
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -154,7 +206,8 @@ export async function registerPlayerName(rawName: string): Promise<RegisterResul
         if (verifySnap.exists()) {
           return {
             status: 'taken',
-            error: 'Questo nome è già registrato. Scegline uno diverso.',
+            error:
+              'Questo nome è già usato da un altro giocatore. Scegline uno diverso.',
           };
         }
       } catch {

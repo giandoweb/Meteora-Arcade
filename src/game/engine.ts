@@ -1,13 +1,17 @@
 import { SoundEngine } from './audio';
 import {
+  CelestialBodyDef,
+  getCelestialForLevel,
+  getUnlockedCelestials,
+} from './celestial';
+import {
+  BONUS_SUN_CONFIG,
   GameState,
   HudSnapshot,
   LEVEL_DURATION_SEC,
   METEOR_TIERS,
   MeteorSize,
-  SPECIAL_TIERS,
   STARTING_LIVES,
-  SpecialKind,
   STORAGE_KEYS,
   TRIPLE_CANNON_DURATION_SEC,
 } from './types';
@@ -60,13 +64,28 @@ interface Meteor {
   fromSplit: boolean;
 }
 
-interface SpecialEntity {
+interface CelestialEntity {
   id: number;
-  kind: SpecialKind;
+  def: CelestialBodyDef;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  points: number;
+  rotation: number;
+  hitFlash: number;
+  squash: number;
+  warningActive: boolean;
+}
+
+interface BonusSun {
+  id: number;
   x: number;
   y: number;
   baseX: number;
-  vx: number;
   vy: number;
   radius: number;
   hp: number;
@@ -74,12 +93,9 @@ interface SpecialEntity {
   points: number;
   phase: number;
   waveAmp: number;
-  waveFreq: number;
   rotation: number;
-  tilt: number;
   hitFlash: number;
   squash: number;
-  warningActive: boolean;
   tailTimer: number;
 }
 
@@ -128,7 +144,7 @@ interface BreachImpact {
   timer: number;
 }
 
-const MAX_PARTICLES = 260;
+const MAX_PARTICLES = 300;
 
 export class MeteoraEngine {
   private canvas: HTMLCanvasElement;
@@ -154,6 +170,7 @@ export class MeteoraEngine {
   private isNewRecord = false;
   private lives = STARTING_LIVES;
   private level = 1;
+  private levelElapsedSec = 0;
   private speedMultiplier = 1;
   private maxSpeedMultiplier = 1;
   private elapsedSec = 0;
@@ -164,12 +181,12 @@ export class MeteoraEngine {
     medio: 0,
     piccolo: 0,
   };
-  private destroyedSpecials: Record<SpecialKind, number> = {
-    cometa: 0,
-    navicella: 0,
-    pianeta: 0,
-    sole: 0,
-  };
+  private destroyedCelestials = 0;
+  private destroyedSuns = 0;
+
+  private justReachedBody: CelestialBodyDef | null = null;
+  private levelRewardedLife = false;
+  private levelCompleteLockedUntil = 0;
 
   private levelBanner: string | null = null;
   private levelBannerTone: 'amber' | 'bonus' = 'amber';
@@ -193,9 +210,9 @@ export class MeteoraEngine {
   private shakeMag = 0;
   private lineFlash = 0;
   private spawnTimer = 0.8;
-  private specialSpawnTimer = 10;
+  private celestialSpawnTimer = 6;
   private sunSpawnTimer = 95;
-  private nextMeteorId = 1;
+  private nextEntityId = 1;
   private gameOverLockedUntil = 0;
   private breachImpact: BreachImpact | null = null;
   private titleClock = 0;
@@ -204,7 +221,8 @@ export class MeteoraEngine {
   private stars: Star[] = [];
   private bullets: Bullet[] = [];
   private meteors: Meteor[] = [];
-  private specials: SpecialEntity[] = [];
+  private celestials: CelestialEntity[] = [];
+  private bonusSun: BonusSun | null = null;
   private ambientMeteors: Meteor[] = [];
   private particles: Particle[] = [];
   private shockwaves: Shockwave[] = [];
@@ -228,12 +246,10 @@ export class MeteoraEngine {
     this.ctx = context;
     this.onHudUpdate = onHudUpdate;
 
-    // Load persistent preferences
     this.highScore = this.readNumberStorage(STORAGE_KEYS.highScore, 0);
     const savedMuted = this.readBooleanStorage(STORAGE_KEYS.muted, false);
     this.sound = new SoundEngine(savedMuted);
 
-    // Pre-allocate particle pool
     for (let i = 0; i < MAX_PARTICLES; i++) {
       this.particles.push({
         active: false,
@@ -284,7 +300,7 @@ export class MeteoraEngine {
     try {
       window.localStorage.setItem(key, value);
     } catch {
-      // Ignore storage errors (private mode / quota)
+      // Ignore storage errors
     }
   }
 
@@ -342,6 +358,42 @@ export class MeteoraEngine {
     this.emitHud();
   }
 
+  public advanceToNextLevel(): void {
+    if (this.state !== 'LEVEL_COMPLETE') return;
+    this.sound.unlock();
+
+    const newlyUnlocked = this.justReachedBody;
+    this.level += 1;
+    this.levelElapsedSec = 0;
+    this.justReachedBody = null;
+    this.levelRewardedLife = false;
+    this.speedMultiplier = this.computeTargetSpeed(this.level, 0);
+    if (this.speedMultiplier > this.maxSpeedMultiplier) {
+      this.maxSpeedMultiplier = this.speedMultiplier;
+    }
+
+    // Clear bullets and push any low threats safely away for a fair start
+    this.bullets = [];
+    this.dangerActive = false;
+    this.spawnTimer = 1.2;
+    this.celestialSpawnTimer = 3.8; // Showcase the newly unlocked planet/galaxy promptly!
+
+    // Trim meteors that were already near the bottom line so resuming feels fair
+    this.meteors = this.meteors.filter((m) => m.y < this.dangerY - 120);
+    this.celestials = this.celestials.filter((c) => c.y < this.dangerY - 140);
+
+    if (newlyUnlocked) {
+      this.levelBanner = `Livello ${this.level} · Attivo: ${newlyUnlocked.name}`;
+      this.levelBannerTone = 'bonus';
+      this.levelBannerTimer = 2.8;
+    }
+
+    this.clearInputs();
+    this.state = 'PLAYING';
+    this.lastTime = performance.now();
+    this.emitHud();
+  }
+
   public returnToMenu(): void {
     this.clearInputs();
     this.resetRun();
@@ -358,11 +410,16 @@ export class MeteoraEngine {
     this.emitHud();
   }
 
+  private computeTargetSpeed(level: number, inLevelFraction: number): number {
+    return Math.min(3.1, 1 + (level - 1) * 0.14 + inLevelFraction * 0.08);
+  }
+
   private resetRun(): void {
     this.score = 0;
     this.isNewRecord = false;
     this.lives = STARTING_LIVES;
     this.level = 1;
+    this.levelElapsedSec = 0;
     this.speedMultiplier = 1;
     this.maxSpeedMultiplier = 1;
     this.elapsedSec = 0;
@@ -373,12 +430,10 @@ export class MeteoraEngine {
       medio: 0,
       piccolo: 0,
     };
-    this.destroyedSpecials = {
-      cometa: 0,
-      navicella: 0,
-      pianeta: 0,
-      sole: 0,
-    };
+    this.destroyedCelestials = 0;
+    this.destroyedSuns = 0;
+    this.justReachedBody = null;
+    this.levelRewardedLife = false;
     this.levelBanner = null;
     this.levelBannerTone = 'amber';
     this.levelBannerTimer = 0;
@@ -400,19 +455,20 @@ export class MeteoraEngine {
     this.lineFlash = 0;
     this.breachImpact = null;
     this.spawnTimer = 0.7;
-    this.specialSpawnTimer = 8;
-    // Random mini-sun strictly between 1 minute (60s) and 3 minutes (180s)
+    this.celestialSpawnTimer = 5.5;
+    // Random bonus mini-sun strictly between 1 minute (60s) and 3 minutes (180s)
     this.sunSpawnTimer = 60 + Math.random() * 120;
 
     this.bullets = [];
     this.meteors = [];
-    this.specials = [];
+    this.celestials = [];
+    this.bonusSun = null;
     this.shockwaves = [];
     this.popups = [];
     for (const p of this.particles) p.active = false;
     this.clearInputs();
 
-    // Seed 3 gently staggered meteorites of varied sizes so the opening feels calm and clear
+    // Level 1 starts purely with meteorites (no planets yet!)
     this.spawnMeteor('grande', this.width * 0.28, -50);
     this.spawnMeteor('medio', this.width * 0.56, -135);
     this.spawnMeteor('piccolo', this.width * 0.74, -220);
@@ -447,7 +503,7 @@ export class MeteoraEngine {
 
   private initStars(): void {
     this.stars = [];
-    const count = Math.min(110, Math.floor((this.width * this.height) / 11000));
+    const count = Math.min(115, Math.floor((this.width * this.height) / 10800));
     const tints = ['#F4F1EA', '#E2D8C8', '#C8D3E0', '#FDE68A'];
     for (let i = 0; i < count; i++) {
       const layer = Math.random();
@@ -520,6 +576,16 @@ export class MeteoraEngine {
       return;
     }
 
+    if (this.state === 'LEVEL_COMPLETE') {
+      if (
+        (code === 'Enter' || code === 'Space') &&
+        performance.now() >= this.levelCompleteLockedUntil
+      ) {
+        this.advanceToNextLevel();
+      }
+      return;
+    }
+
     if (this.state === 'TITLE_MENU') {
       if (
         this.allowStart &&
@@ -583,7 +649,7 @@ export class MeteoraEngine {
     try {
       this.canvas.setPointerCapture(e.pointerId);
     } catch {
-      // Ignore capture errors on synthetic events
+      // Ignore capture errors
     }
   };
 
@@ -634,14 +700,13 @@ export class MeteoraEngine {
   private update(dt: number): void {
     this.titleClock += dt;
 
-    // Gentle starfield drift in all non-paused states
     const starSpeedFactor =
       this.state === 'PLAYING'
         ? this.breachImpact
           ? 0.25
           : 1 + (this.speedMultiplier - 1) * 0.65
-        : this.state === 'TITLE_MENU'
-        ? 0.48
+        : this.state === 'TITLE_MENU' || this.state === 'LEVEL_COMPLETE'
+        ? 0.35
         : 0;
 
     for (const s of this.stars) {
@@ -659,14 +724,17 @@ export class MeteoraEngine {
       return;
     }
 
-    if (this.state === 'PAUSED' || this.state === 'GAME_OVER') {
-      this.updateParticles(dt * 0.4);
-      this.updateShockwaves(dt * 0.5);
+    if (
+      this.state === 'PAUSED' ||
+      this.state === 'LEVEL_COMPLETE' ||
+      this.state === 'GAME_OVER'
+    ) {
+      this.updateParticles(dt * 0.35);
+      this.updateShockwaves(dt * 0.45);
       this.shakeMag *= Math.pow(0.01, dt);
       return;
     }
 
-    // Breach slow-motion transition into Game Over
     if (this.breachImpact) {
       this.breachImpact.timer -= dt;
       this.shakeMag *= Math.pow(0.04, dt);
@@ -685,7 +753,6 @@ export class MeteoraEngine {
       return;
     }
 
-    // Brief hitstop on heavy Colosso/Grande kills
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       this.shakeMag *= Math.pow(0.02, dt);
@@ -693,6 +760,7 @@ export class MeteoraEngine {
     }
 
     this.elapsedSec += dt;
+    this.levelElapsedSec += dt;
     this.shakeMag *= Math.pow(0.008, dt);
     this.lineFlash = Math.max(0, this.lineFlash - dt * 2.2);
     this.muzzleFlash = Math.max(0, this.muzzleFlash - dt * 16);
@@ -701,50 +769,15 @@ export class MeteoraEngine {
     this.extraLifeFlashTimer = Math.max(0, this.extraLifeFlashTimer - dt);
     this.tripleCannonTimer = Math.max(0, this.tripleCannonTimer - dt);
 
-    // Random bonus mini-sun spawns every 60–180 seconds
-    this.sunSpawnTimer -= dt;
-    if (this.sunSpawnTimer <= 0) {
-      if (!this.specials.some((sp) => sp.kind === 'sole')) {
-        this.spawnSpecial('sole');
-      }
-      this.sunSpawnTimer = 60 + Math.random() * 120;
+    // Check 60-second level completion -> pause and ask user to confirm next level!
+    if (this.levelElapsedSec >= LEVEL_DURATION_SEC) {
+      this.triggerLevelComplete();
+      return;
     }
 
-    // Level advances strictly every 60 seconds
-    const nextLevel = Math.floor(this.elapsedSec / LEVEL_DURATION_SEC) + 1;
-    if (nextLevel > this.level) {
-      this.level = nextLevel;
-      if (this.level % 5 === 0) {
-        this.lives += 1;
-        this.extraLifeFlashTimer = 1.6;
-        this.sound.playExtraLife();
-        this.levelBannerTone = 'bonus';
-        if (this.level === 5) {
-          this.levelBanner = 'Livello 5 · +1 vita · Arrivano le comete';
-          this.spawnSpecial('cometa');
-        } else if (this.level === 10) {
-          this.levelBanner = 'Livello 10 · +1 vita · Navicelle in arrivo';
-          this.spawnSpecial('navicella');
-        } else if (this.level === 15) {
-          this.levelBanner = 'Livello 15 · +1 vita · Planetoidi in arrivo';
-          this.spawnSpecial('pianeta');
-        } else {
-          this.levelBanner = `Livello ${this.level} · +1 vita · Sciame intensificato`;
-          this.spawnUnlockedSpecial();
-        }
-        this.levelBannerTimer = 3.6;
-      } else {
-        this.sound.playLevelUp();
-        this.levelBannerTone = 'amber';
-        this.levelBanner = `Livello ${this.level} · ${this.speedMultiplier.toFixed(1)}×`;
-        this.levelBannerTimer = 2.4;
-      }
-      this.emitHud();
-    }
-
-    // Gentler, smoother speed progression tied to the 1-minute level rhythm
-    const inLevelFraction = (this.elapsedSec % LEVEL_DURATION_SEC) / LEVEL_DURATION_SEC;
-    const targetSpeed = Math.min(3.1, 1 + (this.level - 1) * 0.14 + inLevelFraction * 0.08);
+    // Smooth speed ramp inside current level
+    const inLevelFraction = this.levelElapsedSec / LEVEL_DURATION_SEC;
+    const targetSpeed = this.computeTargetSpeed(this.level, inLevelFraction);
     this.speedMultiplier += (targetSpeed - this.speedMultiplier) * Math.min(1, dt * 2.5);
     if (this.speedMultiplier > this.maxSpeedMultiplier) {
       this.maxSpeedMultiplier = this.speedMultiplier;
@@ -758,7 +791,15 @@ export class MeteoraEngine {
       }
     }
 
-    // Update ship movement
+    // Random bonus mini-sun every 60–180 seconds (3 hits -> 5s triple cannon)
+    this.sunSpawnTimer -= dt;
+    if (this.sunSpawnTimer <= 0) {
+      if (!this.bonusSun) {
+        this.spawnBonusSun();
+      }
+      this.sunSpawnTimer = 60 + Math.random() * 120;
+    }
+
     this.updateShip(dt);
 
     // Update bullets
@@ -772,30 +813,37 @@ export class MeteoraEngine {
       }
     }
 
-    // Spawn descending meteorites (slightly easier cadence)
+    // Spawn descending meteorites
     this.spawnTimer -= dt;
     if (this.spawnTimer <= 0) {
-      const activeCap = Math.min(18, 9 + Math.floor(this.level * 0.9));
+      const activeCap = Math.min(18, 9 + Math.floor(this.level * 0.8));
       if (this.meteors.length < activeCap) {
         this.spawnWaveMeteor();
       }
-      const baseInterval = Math.max(0.78, 2.08 - (this.speedMultiplier - 1) * 0.54);
+      const baseInterval = Math.max(0.82, 2.15 - (this.speedMultiplier - 1) * 0.52);
       this.spawnTimer = baseInterval * (0.85 + Math.random() * 0.34);
     }
 
-    // Spawn special elements unlocked every 5 levels (comets at 5+, ships at 10+, planetoids at 15+)
-    if (this.level >= 5) {
-      this.specialSpawnTimer -= dt;
-      if (this.specialSpawnTimer <= 0) {
-        if (this.specials.length < Math.min(4, 1 + Math.floor(this.level / 5))) {
-          this.spawnUnlockedSpecial();
+    // Spawn unlocked celestial bodies (Level 1: none; Level 2: Luna; Level 3: Luna + Marte; ...)
+    const unlockedBodies = getUnlockedCelestials(this.level);
+    if (unlockedBodies.length > 0) {
+      this.celestialSpawnTimer -= dt;
+      if (this.celestialSpawnTimer <= 0) {
+        const maxCelestials = Math.min(3, 1 + Math.floor(unlockedBodies.length / 3));
+        if (this.celestials.length < maxCelestials) {
+          // Slightly favor more recently unlocked planets while keeping all earlier ones in rotation
+          const pick =
+            Math.random() < 0.45
+              ? unlockedBodies[unlockedBodies.length - 1]
+              : unlockedBodies[Math.floor(Math.random() * unlockedBodies.length)];
+          this.spawnCelestial(pick);
         }
-        const specialInterval = Math.max(4.6, 11.5 - Math.floor((this.level - 5) / 5) * 1.8);
-        this.specialSpawnTimer = specialInterval * (0.8 + Math.random() * 0.4);
+        const interval = Math.max(5.8, 12.5 - unlockedBodies.length * 0.7);
+        this.celestialSpawnTimer = interval * (0.8 + Math.random() * 0.4);
       }
     }
 
-    // Update meteorites & check bottom breach (costs 1 life; ends run on 0 lives)
+    // Update meteorites & check bottom breach
     let anyDanger = false;
     let closestBottom = 0;
 
@@ -829,90 +877,64 @@ export class MeteoraEngine {
       }
     }
 
-    // Update special entities (comets, enemy ships, ringed planetoids)
-    for (let i = this.specials.length - 1; i >= 0; i--) {
-      const s = this.specials[i];
-      s.phase += dt;
-      s.hitFlash = Math.max(0, s.hitFlash - dt * 11);
-      s.squash += (1 - s.squash) * Math.min(1, dt * 14);
+    // Update unlocked celestial planet/galaxy bodies & check bottom breach
+    for (let i = this.celestials.length - 1; i >= 0; i--) {
+      const c = this.celestials[i];
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      c.rotation += (c.def.isGalaxy ? 0.55 : 0.25) * dt;
+      c.hitFlash = Math.max(0, c.hitFlash - dt * 11);
+      c.squash += (1 - c.squash) * Math.min(1, dt * 14);
 
-      if (s.kind === 'cometa') {
-        s.x += s.vx * dt;
-        s.y += s.vy * dt;
-        s.tailTimer -= dt;
-        if (s.tailTimer <= 0) {
-          s.tailTimer = 0.025;
-          this.spawnParticle({
-            x: s.x - s.vx * 0.04 + (Math.random() - 0.5) * 8,
-            y: s.y - s.vy * 0.04 + (Math.random() - 0.5) * 6,
-            vx: -s.vx * 0.22 + (Math.random() - 0.5) * 24,
-            vy: -38 - Math.random() * 26,
-            size: 2.2 + Math.random() * 2.8,
-            color: Math.random() < 0.5 ? '#BFDBFE' : '#FDE68A',
-            maxLife: 0.35 + Math.random() * 0.25,
-            kind: 'dust',
-          });
-        }
-        const margin = s.radius + 8;
-        if (s.x < margin || s.x > this.width - margin) {
-          s.vx = -s.vx;
-          s.x = Math.max(margin, Math.min(this.width - margin, s.x));
-        }
-      } else if (s.kind === 'navicella') {
-        s.y += s.vy * dt;
-        const targetX = s.baseX + Math.sin(s.phase * s.waveFreq) * s.waveAmp;
-        const clampedX = Math.max(s.radius + 14, Math.min(this.width - s.radius - 14, targetX));
-        s.vx = (clampedX - s.x) / Math.max(dt, 0.001);
-        s.x = clampedX;
-        s.tilt = Math.max(-0.26, Math.min(0.26, s.vx / 480));
-      } else if (s.kind === 'sole') {
-        // Radiant mini-sun drifts gently downward in a soft wave
-        s.y += s.vy * dt;
-        s.rotation += dt * 0.9;
-        const targetX = s.baseX + Math.sin(s.phase * s.waveFreq) * s.waveAmp;
-        s.x = Math.max(s.radius + 20, Math.min(this.width - s.radius - 20, targetX));
-        s.tailTimer -= dt;
-        if (s.tailTimer <= 0) {
-          s.tailTimer = 0.08;
-          const a = Math.random() * Math.PI * 2;
-          this.spawnParticle({
-            x: s.x + Math.cos(a) * s.radius,
-            y: s.y + Math.sin(a) * s.radius,
-            vx: Math.cos(a) * 28,
-            vy: Math.sin(a) * 28 - 10,
-            size: 2.2,
-            color: '#FDE68A',
-            maxLife: 0.35,
-            kind: 'spark',
-          });
-        }
-        // Bonus mini-sun passes harmlessly off the bottom if missed (never costs a life)
-        if (s.y - s.radius > this.height + 24) {
-          this.specials.splice(i, 1);
-        }
-        continue;
-      } else {
-        // Ringed planetoid descends calmly with slow drift
-        s.x += s.vx * dt;
-        s.y += s.vy * dt;
-        s.rotation += dt * 0.28;
-        const margin = s.radius + 18;
-        if (s.x < margin || s.x > this.width - margin) {
-          s.vx = -s.vx;
-          s.x = Math.max(margin, Math.min(this.width - margin, s.x));
-        }
+      const margin = c.radius + 14;
+      if (c.x < margin) {
+        c.x = margin;
+        c.vx = Math.abs(c.vx);
+      } else if (c.x > this.width - margin) {
+        c.x = this.width - margin;
+        c.vx = -Math.abs(c.vx);
       }
 
-      const bottomEdge = s.y + s.radius * 0.72;
-      s.warningActive = bottomEdge >= this.dangerY * 0.68;
-      if (s.warningActive) {
+      const bottomEdge = c.y + c.radius * 0.74;
+      c.warningActive = bottomEdge >= this.dangerY * 0.68;
+      if (c.warningActive) {
         anyDanger = true;
         if (bottomEdge > closestBottom) closestBottom = bottomEdge;
       }
 
       if (bottomEdge >= this.dangerY) {
-        const fatal = this.handleBreach(s.x, s.radius, s.id, 'special', i);
+        const fatal = this.handleBreach(c.x, c.radius, c.id, 'celestial', i);
         if (fatal) return;
+      }
+    }
+
+    // Update random bonus mini-sun (passes harmlessly if missed)
+    if (this.bonusSun) {
+      const s = this.bonusSun;
+      s.phase += dt;
+      s.y += s.vy * dt;
+      s.rotation += dt * 0.9;
+      s.hitFlash = Math.max(0, s.hitFlash - dt * 11);
+      s.squash += (1 - s.squash) * Math.min(1, dt * 14);
+      const targetX = s.baseX + Math.sin(s.phase * 1.15) * s.waveAmp;
+      s.x = Math.max(s.radius + 20, Math.min(this.width - s.radius - 20, targetX));
+      s.tailTimer -= dt;
+      if (s.tailTimer <= 0) {
+        s.tailTimer = 0.08;
+        const a = Math.random() * Math.PI * 2;
+        this.spawnParticle({
+          x: s.x + Math.cos(a) * s.radius,
+          y: s.y + Math.sin(a) * s.radius,
+          vx: Math.cos(a) * 28,
+          vy: Math.sin(a) * 28 - 10,
+          size: 2.2,
+          color: '#FDE68A',
+          maxLife: 0.35,
+          kind: 'spark',
+        });
+      }
+      if (s.y - s.radius > this.height + 24) {
+        this.bonusSun = null;
       }
     }
 
@@ -923,20 +945,34 @@ export class MeteoraEngine {
     }
     this.dangerActive = anyDanger;
 
-    // Collisions: bullets vs meteorites & special entities
     this.resolveCollisions();
 
-    // Update FX
     this.updateParticles(dt);
     this.updateShockwaves(dt);
     this.updatePopups(dt);
 
-    // Throttled HUD updates (~10Hz keeps React completely off the 60fps hot path)
     this.hudEmitTimer += dt;
     if (this.hudEmitTimer >= 0.1) {
       this.hudEmitTimer = 0;
       this.emitHud();
     }
+  }
+
+  private triggerLevelComplete(): void {
+    const reached = getCelestialForLevel(this.level);
+    this.justReachedBody = reached;
+    const rewardedLife = this.level % 5 === 0;
+    this.levelRewardedLife = rewardedLife;
+    if (rewardedLife) {
+      this.lives += 1;
+      this.extraLifeFlashTimer = 1.6;
+    }
+
+    this.sound.playCelestialArrival(rewardedLife);
+    this.clearInputs();
+    this.levelCompleteLockedUntil = performance.now() + 450;
+    this.state = 'LEVEL_COMPLETE';
+    this.emitHud();
   }
 
   private updateAmbientMeteors(dt: number): void {
@@ -965,7 +1001,6 @@ export class MeteoraEngine {
     const shipPadding = 30;
 
     if (keyboardDir !== 0) {
-      // Keyboard overrides pointer drag for instant precision
       this.pointerTargetX = null;
       const targetVx = keyboardDir * maxShipSpeed;
       this.shipVx += (targetVx - this.shipVx) * Math.min(1, dt * 18);
@@ -995,7 +1030,6 @@ export class MeteoraEngine {
     const targetTilt = Math.max(-0.24, Math.min(0.24, this.shipVx / 2200));
     this.shipTilt += (targetTilt - this.shipTilt) * Math.min(1, dt * 14);
 
-    // Firing (edge-buffered + continuous hold)
     this.fireCooldown = Math.max(0, this.fireCooldown - dt);
     this.fireBuffer = Math.max(0, this.fireBuffer - dt);
     const holdingFire =
@@ -1016,7 +1050,6 @@ export class MeteoraEngine {
     const isTriple = this.tripleCannonTimer > 0;
 
     if (isTriple) {
-      // Triple cannon spread: center + angled left & right wing cannons
       const shots = [
         { ox: 0, oy: -24, vx: 0, vy: -bulletSpeed },
         { ox: -16, oy: -10, vx: -130, vy: -bulletSpeed * 0.97 },
@@ -1070,7 +1103,6 @@ export class MeteoraEngine {
     const minX = radius + 24;
     const maxX = Math.max(minX + 10, this.width - radius - 24);
 
-    // Avoid spawning directly overlapping another high meteor
     let chosenX = minX + Math.random() * (maxX - minX);
     for (let attempt = 0; attempt < 6; attempt++) {
       const candidate = minX + Math.random() * (maxX - minX);
@@ -1085,7 +1117,6 @@ export class MeteoraEngine {
 
     this.spawnMeteor(tier, chosenX, -radius - 16);
 
-    // Occasional gentle twin drop only at level 4+
     if (this.level >= 4 && Math.random() < Math.min(0.24, (this.level - 3) * 0.04)) {
       const sideTier: MeteorSize = Math.random() < 0.5 ? 'piccolo' : 'medio';
       const offset = (Math.random() < 0.5 ? -1 : 1) * (140 + Math.random() * 170);
@@ -1096,57 +1127,58 @@ export class MeteoraEngine {
     }
   }
 
-  private spawnUnlockedSpecial(): void {
-    const pool: SpecialKind[] = ['cometa'];
-    if (this.level >= 10) pool.push('navicella');
-    if (this.level >= 15) pool.push('pianeta');
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
-    this.spawnSpecial(chosen);
+  private spawnCelestial(def: CelestialBodyDef): void {
+    const heightScale = Math.max(0.8, Math.min(1.18, this.height / 760));
+    const baseFallSpeed = 46 * heightScale;
+    const margin = def.radius + 44;
+    const safeWidth = Math.max(80, this.width - margin * 2);
+    const x = margin + Math.random() * safeWidth;
+    const vy = baseFallSpeed * def.speedFactor * this.speedMultiplier;
+    const vx = (Math.random() < 0.5 ? -1 : 1) * (14 + Math.random() * 18);
+
+    this.celestials.push({
+      id: this.nextEntityId++,
+      def,
+      x,
+      y: -def.radius - 30,
+      vx,
+      vy,
+      radius: def.radius,
+      hp: def.hp,
+      maxHp: def.hp,
+      points: def.points,
+      rotation: Math.random() * Math.PI * 2,
+      hitFlash: 0,
+      squash: 1,
+      warningActive: false,
+    });
   }
 
-  private spawnSpecial(kind: SpecialKind): void {
-    const cfg = SPECIAL_TIERS[kind];
+  private spawnBonusSun(): void {
+    const cfg = BONUS_SUN_CONFIG;
     const heightScale = Math.max(0.8, Math.min(1.18, this.height / 760));
-    const baseFallSpeed = 48 * heightScale;
+    const baseFallSpeed = 46 * heightScale;
     const margin = cfg.radius + 46;
     const safeWidth = Math.max(80, this.width - margin * 2);
     const x = margin + Math.random() * safeWidth;
-    const vy = baseFallSpeed * cfg.speedFactor * this.speedMultiplier;
 
-    let vx = 0;
-    if (kind === 'cometa') {
-      vx = (Math.random() < 0.5 ? -1 : 1) * (48 + Math.random() * 34);
-    } else if (kind === 'pianeta') {
-      vx = (Math.random() < 0.5 ? -1 : 1) * 18;
-    }
-
-    this.specials.push({
-      id: this.nextMeteorId++,
-      kind,
+    this.bonusSun = {
+      id: this.nextEntityId++,
       x,
-      y: -cfg.radius - 28,
+      y: -cfg.radius - 30,
       baseX: x,
-      vx,
-      vy,
+      vy: baseFallSpeed * cfg.speedFactor * this.speedMultiplier,
       radius: cfg.radius,
       hp: cfg.hp,
       maxHp: cfg.hp,
       points: cfg.points,
       phase: Math.random() * Math.PI * 2,
-      waveAmp:
-        kind === 'navicella'
-          ? Math.min(120, Math.max(58, this.width * 0.1))
-          : kind === 'sole'
-          ? Math.min(64, Math.max(28, this.width * 0.05))
-          : 0,
-      waveFreq: kind === 'sole' ? 1.15 : 1.5 + Math.random() * 0.55,
-      rotation: Math.random() * Math.PI * 2,
-      tilt: 0,
+      waveAmp: Math.min(64, Math.max(28, this.width * 0.05)),
+      rotation: 0,
       hitFlash: 0,
       squash: 1,
-      warningActive: false,
       tailTimer: 0,
-    });
+    };
   }
 
   private pickRandomTier(): MeteorSize {
@@ -1174,7 +1206,6 @@ export class MeteoraEngine {
     const radius =
       cfg.minRadius + Math.random() * (cfg.maxRadius - cfg.minRadius);
 
-    // Gentler, more approachable base descent speed
     const heightScale = Math.max(0.8, Math.min(1.18, this.height / 760));
     const baseFallSpeed = 48 * heightScale;
     const speedJitter = 0.88 + Math.random() * 0.22;
@@ -1183,7 +1214,8 @@ export class MeteoraEngine {
     const lateralMax = tier === 'piccolo' ? 48 : tier === 'medio' ? 30 : 18;
     const vx = (Math.random() - 0.5) * lateralMax * 2;
 
-    const vertexCount = tier === 'colosso' ? 12 : tier === 'grande' ? 11 : tier === 'medio' ? 10 : 8;
+    const vertexCount =
+      tier === 'colosso' ? 12 : tier === 'grande' ? 11 : tier === 'medio' ? 10 : 8;
     const vertices: Array<{ angle: number; dist: number }> = [];
     for (let i = 0; i < vertexCount; i++) {
       const baseAngle = (i / vertexCount) * Math.PI * 2;
@@ -1207,7 +1239,7 @@ export class MeteoraEngine {
     }
 
     return {
-      id: this.nextMeteorId++,
+      id: this.nextEntityId++,
       tier,
       x,
       y,
@@ -1215,7 +1247,9 @@ export class MeteoraEngine {
       vy,
       radius,
       rotation: Math.random() * Math.PI * 2,
-      rotSpeed: (Math.random() - 0.5) * (tier === 'piccolo' ? 2.8 : tier === 'medio' ? 1.8 : 0.9),
+      rotSpeed:
+        (Math.random() - 0.5) *
+        (tier === 'piccolo' ? 2.8 : tier === 'medio' ? 1.8 : 0.9),
       hp: cfg.hp,
       maxHp: cfg.hp,
       points: cfg.points,
@@ -1234,36 +1268,72 @@ export class MeteoraEngine {
       const b = this.bullets[bi];
       let hit = false;
 
-      // Check special entities first
-      for (let si = this.specials.length - 1; si >= 0; si--) {
-        const s = this.specials[si];
+      // Bonus mini-sun collision
+      if (this.bonusSun) {
+        const s = this.bonusSun;
         const dx = b.x - s.x;
         const dy = b.y - s.y;
-        const hitDist = s.radius + 6;
+        const hitDist = s.radius + 7;
         if (dx * dx + dy * dy <= hitDist * hitDist) {
           hit = true;
           s.hp -= 1;
           s.hitFlash = 1;
-          s.squash = 1.13;
-
-          for (let k = 0; k < 7; k++) {
+          s.squash = 1.15;
+          for (let k = 0; k < 8; k++) {
             this.spawnParticle({
               x: b.x,
               y: b.y,
               vx: (Math.random() - 0.5) * 230,
               vy: 40 + Math.random() * 140,
-              size: 1.6 + Math.random() * 2.2,
-              color: k % 2 === 0 ? '#FEF3C7' : SPECIAL_TIERS[s.kind].accent,
-              maxLife: 0.16 + Math.random() * 0.14,
+              size: 1.8 + Math.random() * 2.2,
+              color: k % 2 === 0 ? '#FFFFFF' : '#FDE047',
+              maxLife: 0.18 + Math.random() * 0.12,
               kind: 'spark',
             });
           }
-
           if (s.hp <= 0) {
-            this.destroySpecial(si);
+            this.destroyBonusSun();
           } else {
             this.sound.playRockHit();
             s.y = Math.max(-s.radius, s.y - 4);
+            this.shakeMag = Math.max(this.shakeMag, 3);
+          }
+        }
+      }
+
+      if (hit) {
+        this.bullets.splice(bi, 1);
+        continue;
+      }
+
+      // Celestial planet/galaxy bodies collision
+      for (let ci = this.celestials.length - 1; ci >= 0; ci--) {
+        const c = this.celestials[ci];
+        const dx = b.x - c.x;
+        const dy = b.y - c.y;
+        const hitDist = c.radius + 6;
+        if (dx * dx + dy * dy <= hitDist * hitDist) {
+          hit = true;
+          c.hp -= 1;
+          c.hitFlash = 1;
+          c.squash = 1.12;
+          for (let k = 0; k < 7; k++) {
+            this.spawnParticle({
+              x: b.x,
+              y: b.y,
+              vx: (Math.random() - 0.5) * 220,
+              vy: 40 + Math.random() * 140,
+              size: 1.7 + Math.random() * 2.2,
+              color: k % 2 === 0 ? '#FEF3C7' : c.def.accentColor,
+              maxLife: 0.18 + Math.random() * 0.14,
+              kind: 'spark',
+            });
+          }
+          if (c.hp <= 0) {
+            this.destroyCelestial(ci);
+          } else {
+            this.sound.playRockHit();
+            c.y = Math.max(-c.radius, c.y - 3);
             this.shakeMag = Math.max(this.shakeMag, 2.8);
           }
           break;
@@ -1275,6 +1345,7 @@ export class MeteoraEngine {
         continue;
       }
 
+      // Meteorite collisions
       for (let mi = this.meteors.length - 1; mi >= 0; mi--) {
         const m = this.meteors[mi];
         const dx = b.x - m.x;
@@ -1316,86 +1387,134 @@ export class MeteoraEngine {
     }
   }
 
-  private destroySpecial(index: number): void {
-    const s = this.specials[index];
-    this.specials.splice(index, 1);
-    const cfg = SPECIAL_TIERS[s.kind];
+  private destroyBonusSun(): void {
+    const s = this.bonusSun;
+    if (!s) return;
+    this.bonusSun = null;
 
     this.score += s.points;
     this.destroyed += 1;
-    this.destroyedSpecials[s.kind] += 1;
+    this.destroyedSuns += 1;
+    this.recordBestScore();
 
-    if (this.score > this.highScore) {
-      this.highScore = this.score;
-      this.isNewRecord = true;
-      this.writeStorage(STORAGE_KEYS.highScore, String(this.highScore));
-    }
-
-    this.sound.playSpecialBreak(s.kind);
-    this.shakeMag = Math.max(this.shakeMag, cfg.shake);
-    if (cfg.hitstopSec > 0) {
-      this.hitstopTimer = cfg.hitstopSec;
-    }
+    this.sound.playSpecialBreak('sole');
+    this.shakeMag = Math.max(this.shakeMag, BONUS_SUN_CONFIG.shake);
+    this.hitstopTimer = BONUS_SUN_CONFIG.hitstopSec;
 
     this.shockwaves.push({
       x: s.x,
       y: s.y,
       radius: s.radius * 0.5,
-      maxRadius: s.radius * (s.kind === 'pianeta' ? 2.6 : 2.9),
-      color: cfg.accent,
-      lineWidth: s.kind === 'pianeta' ? 3.5 : 2.4,
-      life: 0.42,
-      maxLife: 0.42,
+      maxRadius: s.radius * 3.1,
+      color: '#FDE047',
+      lineWidth: 3.5,
+      life: 0.48,
+      maxLife: 0.48,
     });
 
-    for (let i = 0; i < cfg.particleCount; i++) {
+    for (let i = 0; i < BONUS_SUN_CONFIG.particleCount; i++) {
       const ang = Math.random() * Math.PI * 2;
-      const spd = 65 + Math.random() * (s.kind === 'pianeta' ? 260 : 210);
+      const spd = 75 + Math.random() * 260;
       this.spawnParticle({
-        x: s.x + Math.cos(ang) * s.radius * 0.3,
-        y: s.y + Math.sin(ang) * s.radius * 0.3,
+        x: s.x + Math.cos(ang) * s.radius * 0.25,
+        y: s.y + Math.sin(ang) * s.radius * 0.25,
         vx: Math.cos(ang) * spd,
         vy: Math.sin(ang) * spd,
         size: i % 3 === 0 ? 4 + Math.random() * 4 : 2 + Math.random() * 2.5,
-        color: i % 3 === 0 ? '#FEF3C7' : i % 2 === 0 ? cfg.accent : '#F4F1EA',
-        maxLife: 0.4 + Math.random() * 0.46,
+        color: i % 2 === 0 ? '#FEF08A' : '#F59E0B',
+        maxLife: 0.42 + Math.random() * 0.45,
         kind: i % 3 === 0 ? 'shard' : 'spark',
       });
     }
+
+    this.tripleCannonTimer = TRIPLE_CANNON_DURATION_SEC;
+    this.levelBanner = 'Triplo cannone attivo · 5s';
+    this.levelBannerTone = 'bonus';
+    this.levelBannerTimer = 2.6;
 
     this.popups.push({
       x: s.x,
       y: s.y,
       vy: -68,
-      text: s.kind === 'sole' ? `Triplo cannone · +${s.points}` : `+${s.points}`,
-      color: cfg.accent,
-      scale: s.kind === 'pianeta' || s.kind === 'sole' ? 1.42 : 1.32,
-      life: s.kind === 'sole' ? 1.45 : 1.1,
-      maxLife: s.kind === 'sole' ? 1.45 : 1.1,
+      text: `Triplo cannone · +${s.points}`,
+      color: '#FDE047',
+      scale: 1.42,
+      life: 1.45,
+      maxLife: 1.45,
     });
 
-    // Destroying the mini-sun equips the triple cannon for 5 seconds!
-    if (s.kind === 'sole') {
-      this.tripleCannonTimer = TRIPLE_CANNON_DURATION_SEC;
-      this.levelBanner = 'Triplo cannone attivo · 5s';
-      this.levelBannerTone = 'bonus';
-      this.levelBannerTimer = 2.6;
+    this.emitHud();
+  }
+
+  private destroyCelestial(index: number): void {
+    const c = this.celestials[index];
+    this.celestials.splice(index, 1);
+
+    this.score += c.points;
+    this.destroyed += 1;
+    this.destroyedCelestials += 1;
+    this.recordBestScore();
+
+    this.sound.playCelestialBreak(Boolean(c.def.isGalaxy));
+    this.shakeMag = Math.max(this.shakeMag, 12);
+    this.hitstopTimer = 0.048;
+
+    this.shockwaves.push({
+      x: c.x,
+      y: c.y,
+      radius: c.radius * 0.5,
+      maxRadius: c.radius * 2.7,
+      color: c.def.accentColor,
+      lineWidth: 3.2,
+      life: 0.42,
+      maxLife: 0.42,
+    });
+
+    const pCount = Math.min(44, 24 + c.def.splitCount * 2);
+    for (let i = 0; i < pCount; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 65 + Math.random() * 240;
+      this.spawnParticle({
+        x: c.x + Math.cos(ang) * c.radius * 0.3,
+        y: c.y + Math.sin(ang) * c.radius * 0.3,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: i % 3 === 0 ? 4 + Math.random() * 3.5 : 2 + Math.random() * 2.5,
+        color:
+          i % 3 === 0
+            ? c.def.accentColor
+            : i % 2 === 0
+            ? c.def.primaryColor
+            : c.def.secondaryColor,
+        maxLife: 0.4 + Math.random() * 0.44,
+        kind: i % 3 === 0 ? 'shard' : 'spark',
+      });
     }
 
-    // Destroying a ringed planetoid releases 2 golden high-value piccolo fragments!
-    if (s.kind === 'pianeta') {
-      const safeY = Math.min(s.y, this.dangerY - 190);
-      for (let i = 0; i < 2; i++) {
-        const dir = i === 0 ? -1 : 1;
-        const child = this.spawnMeteor(
-          'piccolo',
-          Math.max(40, Math.min(this.width - 40, s.x + dir * 44)),
-          Math.max(-20, safeY),
-          true
-        );
-        child.vx = dir * 64;
-        child.vy = Math.min(child.vy, 72 * this.speedMultiplier);
-      }
+    this.popups.push({
+      x: c.x,
+      y: c.y,
+      vy: -66,
+      text: `${c.def.name} · +${c.points}`,
+      color: c.def.accentColor,
+      scale: 1.32,
+      life: 1.15,
+      maxLife: 1.15,
+    });
+
+    // Split into exact `splitCount` meteors (Luna -> 2, Marte -> 3, Venere -> 4, ...)
+    const count = c.def.splitCount;
+    const safeY = Math.min(c.y, this.dangerY - 210);
+    for (let i = 0; i < count; i++) {
+      const frac = count === 1 ? 0 : i / (count - 1) - 0.5; // -0.5 .. +0.5
+      const spreadX = frac * Math.min(this.width * 0.38, Math.max(90, count * 42));
+      const spawnX = Math.max(36, Math.min(this.width - 36, c.x + spreadX));
+      const spawnY = Math.max(-24, safeY - Math.abs(frac) * 28);
+      // Mix high-value piccolo fragments with occasional medio for exciting chain-reactions
+      const childTier: MeteorSize = i % 3 === 0 && count <= 5 ? 'medio' : 'piccolo';
+      const child = this.spawnMeteor(childTier, spawnX, spawnY, true);
+      child.vx = frac * 140 + (Math.random() - 0.5) * 28;
+      child.vy = Math.min(child.vy, 66 * this.speedMultiplier);
     }
 
     this.emitHud();
@@ -1409,12 +1528,7 @@ export class MeteoraEngine {
     this.score += m.points;
     this.destroyed += 1;
     this.destroyedByTier[m.tier] += 1;
-
-    if (this.score > this.highScore) {
-      this.highScore = this.score;
-      this.isNewRecord = true;
-      this.writeStorage(STORAGE_KEYS.highScore, String(this.highScore));
-    }
+    this.recordBestScore();
 
     this.sound.playMeteorBreak(m.tier);
     this.shakeMag = Math.max(this.shakeMag, cfg.shake);
@@ -1488,11 +1602,19 @@ export class MeteoraEngine {
     this.emitHud();
   }
 
+  private recordBestScore(): void {
+    if (this.score > this.highScore) {
+      this.highScore = this.score;
+      this.isNewRecord = true;
+      this.writeStorage(STORAGE_KEYS.highScore, String(this.highScore));
+    }
+  }
+
   private handleBreach(
     x: number,
     radius: number,
     id: number,
-    source: 'meteor' | 'special',
+    source: 'meteor' | 'celestial',
     index: number
   ): boolean {
     this.lives = Math.max(0, this.lives - 1);
@@ -1527,7 +1649,6 @@ export class MeteoraEngine {
     }
 
     if (this.lives <= 0) {
-      // Final breach -> dramatic slow-motion into Game Over
       this.sound.playGameOver();
       this.shakeMag = 20;
       this.breachImpact = {
@@ -1536,16 +1657,11 @@ export class MeteoraEngine {
         meteorId: id,
         timer: 0.56,
       };
-      if (this.score > this.highScore) {
-        this.highScore = this.score;
-        this.isNewRecord = true;
-        this.writeStorage(STORAGE_KEYS.highScore, String(this.highScore));
-      }
+      this.recordBestScore();
       this.emitHud();
       return true;
     }
 
-    // Non-fatal breach: deduct 1 life, clear breaching object, keep going
     this.sound.playLifeLost();
     this.shakeMag = 12;
     this.lifeLostFlashTimer = 0.7;
@@ -1553,7 +1669,7 @@ export class MeteoraEngine {
     if (source === 'meteor') {
       this.meteors.splice(index, 1);
     } else {
-      this.specials.splice(index, 1);
+      this.celestials.splice(index, 1);
     }
 
     this.popups.push({
@@ -1647,8 +1763,10 @@ export class MeteoraEngine {
   }
 
   private emitHud(): void {
-    const inLevelSec = this.elapsedSec % LEVEL_DURATION_SEC;
-    const remaining = Math.max(1, Math.ceil(LEVEL_DURATION_SEC - inLevelSec));
+    const remaining = Math.max(
+      0,
+      Math.ceil(LEVEL_DURATION_SEC - this.levelElapsedSec)
+    );
     this.onHudUpdate({
       state: this.state,
       score: this.score,
@@ -1656,14 +1774,19 @@ export class MeteoraEngine {
       isNewRecord: this.isNewRecord,
       lives: this.lives,
       level: this.level,
+      currentDestination: getCelestialForLevel(this.level),
+      justReachedBody: this.justReachedBody,
+      levelRewardedLife: this.levelRewardedLife,
+      nextLevelSpeed: this.computeTargetSpeed(this.level + 1, 0),
       levelTimeRemainingSec: remaining,
-      levelProgress: Math.min(1, inLevelSec / LEVEL_DURATION_SEC),
+      levelProgress: Math.min(1, this.levelElapsedSec / LEVEL_DURATION_SEC),
       speedMultiplier: this.speedMultiplier,
       maxSpeedMultiplier: this.maxSpeedMultiplier,
       tripleCannonSec: this.tripleCannonTimer,
       destroyed: this.destroyed,
       destroyedByTier: { ...this.destroyedByTier },
-      destroyedSpecials: { ...this.destroyedSpecials },
+      destroyedCelestials: this.destroyedCelestials,
+      destroyedSuns: this.destroyedSuns,
       elapsedSec: this.elapsedSec,
       levelBanner: this.levelBanner,
       levelBannerTone: this.levelBannerTone,
@@ -1687,13 +1810,8 @@ export class MeteoraEngine {
       ctx.translate(sx, sy);
     }
 
-    // Parallax stars
     this.renderStars(ctx);
-
-    // Subtle orbital sightline grid marks at outer edges (purely diegetic depth)
     this.renderOrbitalFrame(ctx);
-
-    // Bottom defense horizon line + breach danger ticks
     this.renderDefenseLine(ctx);
 
     if (this.state === 'TITLE_MENU') {
@@ -1702,38 +1820,31 @@ export class MeteoraEngine {
       }
       this.renderShip(ctx, true);
     } else {
-      // Danger target projection lines for close meteorites
       this.renderDangerTelegraphs(ctx);
-
-      // Bullets
       this.renderBullets(ctx);
 
-      // Active meteorites
       for (const m of this.meteors) {
         const isBreaching =
           this.breachImpact !== null && this.breachImpact.meteorId === m.id;
         this.renderMeteor(ctx, m, isBreaching);
       }
 
-      // Special orbital entities (comets, enemy ships, ringed planetoids)
-      for (const s of this.specials) {
+      for (const c of this.celestials) {
         const isBreaching =
-          this.breachImpact !== null && this.breachImpact.meteorId === s.id;
-        this.renderSpecial(ctx, s, isBreaching);
+          this.breachImpact !== null && this.breachImpact.meteorId === c.id;
+        this.renderCelestial(ctx, c, isBreaching);
       }
 
-      // Ship
-      this.renderShip(ctx, false);
+      if (this.bonusSun) {
+        this.renderBonusSun(ctx, this.bonusSun);
+      }
 
-      // Shockwaves & particles
+      this.renderShip(ctx, false);
       this.renderShockwaves(ctx);
       this.renderParticles(ctx);
-
-      // Floating score popups
       this.renderPopups(ctx);
     }
 
-    // Red perimeter flash on breach
     if (this.lineFlash > 0.01) {
       const grad = ctx.createLinearGradient(0, this.dangerY - 140, 0, this.height);
       grad.addColorStop(0, 'rgba(239, 68, 68, 0)');
@@ -1758,7 +1869,6 @@ export class MeteoraEngine {
   }
 
   private renderOrbitalFrame(ctx: CanvasRenderingContext2D): void {
-    // Subtle vertical aiming hairline above ship when playing
     if (this.state === 'PLAYING' && !this.breachImpact) {
       const grad = ctx.createLinearGradient(0, this.shipY - 30, 0, Math.max(80, this.shipY - 360));
       grad.addColorStop(0, 'rgba(245, 158, 11, 0.22)');
@@ -1773,7 +1883,6 @@ export class MeteoraEngine {
       ctx.setLineDash([]);
     }
 
-    // Minimalist lateral range ticks along the side margins
     ctx.strokeStyle = 'rgba(244, 241, 234, 0.08)';
     ctx.lineWidth = 1;
     const step = 64;
@@ -1790,14 +1899,12 @@ export class MeteoraEngine {
   }
 
   private renderDefenseLine(ctx: CanvasRenderingContext2D): void {
-    // Darkened foundation deck below the defense threshold
     const deckGrad = ctx.createLinearGradient(0, this.dangerY, 0, this.height);
     deckGrad.addColorStop(0, this.dangerActive ? 'rgba(239, 68, 68, 0.12)' : 'rgba(245, 158, 11, 0.05)');
     deckGrad.addColorStop(1, 'rgba(11, 14, 20, 0.88)');
     ctx.fillStyle = deckGrad;
     ctx.fillRect(0, this.dangerY, this.width, this.height - this.dangerY);
 
-    // Crisp horizon line
     ctx.strokeStyle =
       this.breachImpact || this.lineFlash > 0.2
         ? 'rgba(239, 68, 68, 0.95)'
@@ -1810,7 +1917,6 @@ export class MeteoraEngine {
     ctx.lineTo(this.width, this.dangerY);
     ctx.stroke();
 
-    // Subtle distance hash marks along the bottom defense line
     ctx.strokeStyle = this.dangerActive
       ? 'rgba(239, 68, 68, 0.3)'
       : 'rgba(244, 241, 234, 0.1)';
@@ -1853,14 +1959,13 @@ export class MeteoraEngine {
     for (const m of this.meteors) {
       if (m.warningActive) drawTelegraph(m.x, m.y, m.radius);
     }
-    for (const s of this.specials) {
-      if (s.warningActive) drawTelegraph(s.x, s.y, s.radius);
+    for (const c of this.celestials) {
+      if (c.warningActive) drawTelegraph(c.x, c.y, c.radius);
     }
   }
 
   private renderBullets(ctx: CanvasRenderingContext2D): void {
     for (const b of this.bullets) {
-      // Orient trail opposite to bullet velocity so angled wing shots look sharp
       const len = Math.hypot(b.vx, b.vy) || 1;
       const tx = b.x - (b.vx / len) * b.trailLen;
       const ty = b.y - (b.vy / len) * b.trailLen;
@@ -1897,7 +2002,6 @@ export class MeteoraEngine {
     ctx.rotate(m.rotation);
     ctx.scale(m.squash, 2 - m.squash);
 
-    // Build organic rock polygon path
     ctx.beginPath();
     m.vertices.forEach((v, i) => {
       const px = Math.cos(v.angle) * v.dist;
@@ -1907,7 +2011,6 @@ export class MeteoraEngine {
     });
     ctx.closePath();
 
-    // Directional solar shading (warm top-left key light)
     const grad = ctx.createRadialGradient(
       -m.radius * 0.35,
       -m.radius * 0.35,
@@ -1932,7 +2035,6 @@ export class MeteoraEngine {
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // Soft glow halo ONLY for high-value Piccolo fragments so they pop visually
     if (m.tier === 'piccolo' && this.state === 'PLAYING') {
       ctx.shadowColor = 'rgba(245, 158, 11, 0.55)';
       ctx.shadowBlur = 10;
@@ -1949,7 +2051,6 @@ export class MeteoraEngine {
     ctx.stroke();
     ctx.shadowBlur = 0;
 
-    // Surface craters
     for (const c of m.craters) {
       ctx.beginPath();
       ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
@@ -1960,7 +2061,6 @@ export class MeteoraEngine {
       ctx.stroke();
     }
 
-    // Glowing mineral ore vein on Piccolo fragments (visual signifier for high value)
     if (cfg.accentVein) {
       ctx.strokeStyle = cfg.accentVein;
       ctx.lineWidth = 1.6;
@@ -1977,7 +2077,6 @@ export class MeteoraEngine {
       ctx.stroke();
     }
 
-    // Fracture cracks when damaged (hp < maxHp)
     if (m.hp < m.maxHp) {
       const damageStages = m.maxHp - m.hp;
       ctx.strokeStyle = 'rgba(251, 191, 36, 0.88)';
@@ -2001,299 +2100,297 @@ export class MeteoraEngine {
     ctx.restore();
   }
 
-  private renderSpecial(
+  private renderCelestial(
     ctx: CanvasRenderingContext2D,
-    s: SpecialEntity,
+    c: CelestialEntity,
     isBreaching: boolean
   ): void {
+    const { def, radius } = c;
     ctx.save();
-    ctx.translate(s.x, s.y);
-    ctx.scale(s.squash, 2 - s.squash);
+    ctx.translate(c.x, c.y);
+    ctx.scale(c.squash, 2 - c.squash);
 
-    if (s.kind === 'cometa') {
-      // Angled comet with sweeping translucent icy-amber coma
-      const angle = Math.atan2(s.vy, s.vx) - Math.PI / 2;
-      ctx.rotate(angle);
-
-      const tailGrad = ctx.createLinearGradient(0, -10, 0, -96);
-      tailGrad.addColorStop(0, 'rgba(191, 219, 254, 0.82)');
-      tailGrad.addColorStop(0.45, 'rgba(147, 197, 253, 0.32)');
-      tailGrad.addColorStop(1, 'rgba(147, 197, 253, 0)');
-      ctx.fillStyle = tailGrad;
-      ctx.beginPath();
-      ctx.moveTo(-11, 2);
-      ctx.lineTo(-22, -96);
-      ctx.lineTo(22, -96);
-      ctx.lineTo(11, 2);
-      ctx.closePath();
-      ctx.fill();
-
-      // Inner bright core stream
-      const innerGrad = ctx.createLinearGradient(0, -4, 0, -56);
-      innerGrad.addColorStop(0, 'rgba(255, 251, 235, 0.9)');
-      innerGrad.addColorStop(1, 'rgba(253, 230, 138, 0)');
-      ctx.fillStyle = innerGrad;
-      ctx.beginPath();
-      ctx.moveTo(-5, 4);
-      ctx.lineTo(0, -56);
-      ctx.lineTo(5, 4);
-      ctx.closePath();
-      ctx.fill();
-
-      // Faceted crystalline nucleus
-      const coreGrad = ctx.createRadialGradient(-4, 4, 2, 0, 2, s.radius);
-      if (isBreaching) {
-        coreGrad.addColorStop(0, '#FCA5A5');
-        coreGrad.addColorStop(1, '#991B1B');
-      } else if (s.hitFlash > 0.25) {
-        coreGrad.addColorStop(0, '#FFFFFF');
-        coreGrad.addColorStop(1, '#FBBF24');
-      } else {
-        coreGrad.addColorStop(0, '#F0F9FF');
-        coreGrad.addColorStop(0.5, '#93C5FD');
-        coreGrad.addColorStop(1, '#334155');
-      }
-      ctx.fillStyle = coreGrad;
-      ctx.strokeStyle = s.warningActive ? '#EF4444' : '#DBEAFE';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(0, s.radius);
-      ctx.lineTo(14, 5);
-      ctx.lineTo(10, -10);
-      ctx.lineTo(-10, -10);
-      ctx.lineTo(-14, 5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    } else if (s.kind === 'navicella') {
-      // Sleek descending hostile interceptor
-      ctx.rotate(s.tilt);
-
-      // Rear upward thrusters
-      const flicker = 0.8 + Math.random() * 0.4;
-      const flameGrad = ctx.createLinearGradient(0, -10, 0, -28 * flicker);
-      flameGrad.addColorStop(0, '#FCA5A5');
-      flameGrad.addColorStop(0.5, '#EF4444');
-      flameGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
-      ctx.fillStyle = flameGrad;
-      ctx.beginPath();
-      ctx.moveTo(-12, -10);
-      ctx.lineTo(-9, -28 * flicker);
-      ctx.lineTo(-6, -10);
-      ctx.moveTo(6, -10);
-      ctx.lineTo(9, -28 * flicker);
-      ctx.lineTo(12, -10);
-      ctx.fill();
-
-      // Swept forward wings
-      ctx.fillStyle = s.hitFlash > 0.25 ? '#FEF3C7' : '#2E3440';
-      ctx.strokeStyle = isBreaching || s.warningActive ? '#EF4444' : '#94A3B8';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(-26, -4);
-      ctx.lineTo(-12, -14);
-      ctx.lineTo(-5, 6);
-      ctx.lineTo(-18, 12);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(26, -4);
-      ctx.lineTo(12, -14);
-      ctx.lineTo(5, 6);
-      ctx.lineTo(18, 12);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Fuselage pointing downward
-      ctx.fillStyle =
-        isBreaching ? '#DC2626' : s.hitFlash > 0.25 ? '#FFFBEB' : '#573636';
-      ctx.strokeStyle = s.warningActive ? '#FCA5A5' : '#F87171';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(0, 22);
-      ctx.lineTo(11, -6);
-      ctx.lineTo(6, -16);
-      ctx.lineTo(-6, -16);
-      ctx.lineTo(-11, -6);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Glowing visor slit
-      ctx.fillStyle = s.hp < s.maxHp ? '#FBBF24' : '#FCA5A5';
-      ctx.beginPath();
-      ctx.moveTo(-5, 4);
-      ctx.lineTo(5, 4);
-      ctx.lineTo(3, 10);
-      ctx.lineTo(-3, 10);
-      ctx.closePath();
-      ctx.fill();
-    } else if (s.kind === 'sole') {
-      // Radiant golden mini-sun (bonus 3-HP target -> 5s triple cannon)
-      const pulse = 1 + Math.sin(this.titleClock * 7) * 0.06;
-
-      // Soft outer corona aura
-      const aura = ctx.createRadialGradient(0, 0, s.radius * 0.5, 0, 0, s.radius * 2.1 * pulse);
-      aura.addColorStop(0, 'rgba(253, 224, 71, 0.55)');
-      aura.addColorStop(0.45, 'rgba(245, 158, 11, 0.22)');
-      aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
-      ctx.fillStyle = aura;
-      ctx.beginPath();
-      ctx.arc(0, 0, s.radius * 2.1 * pulse, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Rotating solar prominence rays
+    if (def.isGalaxy) {
+      // Swirling spiral galaxy disk
       ctx.save();
-      ctx.rotate(s.rotation);
-      const rays = 12;
-      ctx.fillStyle = s.hitFlash > 0.25 ? '#FFFFFF' : '#FBBF24';
-      for (let r = 0; r < rays; r++) {
-        const a = (r / rays) * Math.PI * 2;
-        const rayLen = r % 2 === 0 ? s.radius * 1.48 : s.radius * 1.28;
+      ctx.rotate(c.rotation);
+
+      const halo = ctx.createRadialGradient(0, 0, radius * 0.1, 0, 0, radius * 1.35);
+      halo.addColorStop(0, def.accentColor);
+      halo.addColorStop(0.35, `${def.primaryColor}88`);
+      halo.addColorStop(0.7, `${def.secondaryColor}44`);
+      halo.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius * 1.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3 spiral arms
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      for (let arm = 0; arm < 3; arm++) {
+        ctx.save();
+        ctx.rotate((arm * Math.PI * 2) / 3);
+        ctx.strokeStyle = c.hitFlash > 0.25 ? '#FFFFFF' : def.primaryColor;
+        ctx.globalAlpha = 0.78;
         ctx.beginPath();
-        ctx.moveTo(Math.cos(a - 0.16) * (s.radius * 0.88), Math.sin(a - 0.16) * (s.radius * 0.88));
-        ctx.lineTo(Math.cos(a) * rayLen, Math.sin(a) * rayLen);
-        ctx.lineTo(Math.cos(a + 0.16) * (s.radius * 0.88), Math.sin(a + 0.16) * (s.radius * 0.88));
-        ctx.closePath();
-        ctx.fill();
+        for (let t = 0; t <= 16; t++) {
+          const frac = t / 16;
+          const ang = frac * 2.2;
+          const r = 5 + frac * (radius * 0.95);
+          const px = Math.cos(ang) * r;
+          const py = Math.sin(ang) * r;
+          if (t === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        ctx.restore();
       }
+      ctx.globalAlpha = 1;
+
+      // Bright galactic nucleus
+      ctx.fillStyle = isBreaching ? '#FCA5A5' : '#FFFBEB';
+      ctx.beginPath();
+      ctx.arc(0, 0, radius * 0.28, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
 
-      // Molten incandescent solar core
-      const sunGrad = ctx.createRadialGradient(
-        -s.radius * 0.25,
-        -s.radius * 0.25,
-        s.radius * 0.1,
-        0,
-        0,
-        s.radius
-      );
-      if (s.hitFlash > 0.25) {
-        sunGrad.addColorStop(0, '#FFFFFF');
-        sunGrad.addColorStop(1, '#FEF08A');
-      } else {
-        sunGrad.addColorStop(0, '#FFFBEB');
-        sunGrad.addColorStop(0.42, '#FDE047');
-        sunGrad.addColorStop(0.85, '#F59E0B');
-        sunGrad.addColorStop(1, '#C2410C');
-      }
-      ctx.fillStyle = sunGrad;
-      ctx.beginPath();
-      ctx.arc(0, 0, s.radius, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#FEF3C7';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      // Crisp 3-hit indicator pips cleanly beneath the mini-sun
-      const pipGap = 10;
-      const startX = -((s.maxHp - 1) * pipGap) / 2;
-      for (let h = 0; h < s.maxHp; h++) {
+      if (c.warningActive) {
+        ctx.strokeStyle = '#EF4444';
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(startX + h * pipGap, s.radius + 14, 2.8, 0, Math.PI * 2);
-        ctx.fillStyle = h < s.hp ? '#FEF08A' : 'rgba(244, 241, 234, 0.2)';
-        ctx.fill();
+        ctx.arc(0, 0, radius * 1.05, 0, Math.PI * 2);
+        ctx.stroke();
       }
     } else {
-      // Majestic ringed mini-planetoid (back ring -> banded globe -> front ring)
-      const ringTilt = -0.32;
+      const ringTilt = def.kind === 'urano' ? 1.15 : -0.32;
 
-      // Back half of ring
-      ctx.save();
-      ctx.rotate(ringTilt);
-      ctx.strokeStyle = s.warningActive
-        ? 'rgba(239, 68, 68, 0.7)'
-        : 'rgba(224, 169, 109, 0.62)';
-      ctx.lineWidth = 8;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, s.radius * 1.58, s.radius * 0.42, 0, Math.PI, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
+      // Back half of ring (Saturno / Urano)
+      if (def.hasRing) {
+        ctx.save();
+        ctx.rotate(ringTilt);
+        ctx.strokeStyle = c.warningActive ? 'rgba(239,68,68,0.68)' : `${def.accentColor}99`;
+        ctx.lineWidth = def.kind === 'urano' ? 3.5 : 7;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, radius * 1.56, radius * 0.38, 0, Math.PI, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
 
-      // Planetoid sphere clipped for atmospheric bands
+      // Solar prominence rays if Sole planet body
+      if (def.kind === 'sole_corpo') {
+        ctx.save();
+        ctx.rotate(c.rotation);
+        ctx.fillStyle = c.hitFlash > 0.25 ? '#FFFFFF' : def.primaryColor;
+        for (let r = 0; r < 12; r++) {
+          const a = (r / 12) * Math.PI * 2;
+          const rLen = r % 2 === 0 ? radius * 1.38 : radius * 1.2;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a - 0.14) * radius * 0.9, Math.sin(a - 0.14) * radius * 0.9);
+          ctx.lineTo(Math.cos(a) * rLen, Math.sin(a) * rLen);
+          ctx.lineTo(Math.cos(a + 0.14) * radius * 0.9, Math.sin(a + 0.14) * radius * 0.9);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Clipped sphere with custom planetary details
       ctx.save();
       ctx.beginPath();
-      ctx.arc(0, 0, s.radius, 0, Math.PI * 2);
+      ctx.arc(0, 0, radius, 0, Math.PI * 2);
       ctx.clip();
 
-      const globeGrad = ctx.createRadialGradient(
-        -s.radius * 0.35,
-        -s.radius * 0.35,
-        s.radius * 0.1,
+      const grad = ctx.createRadialGradient(
+        -radius * 0.34,
+        -radius * 0.34,
+        radius * 0.08,
         0,
         0,
-        s.radius * 1.1
+        radius * 1.1
       );
       if (isBreaching) {
-        globeGrad.addColorStop(0, '#FCA5A5');
-        globeGrad.addColorStop(1, '#7F1D1D');
-      } else if (s.hitFlash > 0.25) {
-        globeGrad.addColorStop(0, '#FFFBEB');
-        globeGrad.addColorStop(1, '#D97706');
+        grad.addColorStop(0, '#FCA5A5');
+        grad.addColorStop(1, '#7F1D1D');
+      } else if (c.hitFlash > 0.25) {
+        grad.addColorStop(0, '#FFFFFF');
+        grad.addColorStop(1, '#FBBF24');
       } else {
-        globeGrad.addColorStop(0, '#E8C39E');
-        globeGrad.addColorStop(0.45, '#9A6B4C');
-        globeGrad.addColorStop(1, '#2D2420');
+        grad.addColorStop(0, def.accentColor);
+        grad.addColorStop(0.45, def.primaryColor);
+        grad.addColorStop(1, def.secondaryColor);
       }
-      ctx.fillStyle = globeGrad;
-      ctx.fillRect(-s.radius, -s.radius, s.radius * 2, s.radius * 2);
+      ctx.fillStyle = grad;
+      ctx.fillRect(-radius, -radius, radius * 2, radius * 2);
 
-      // Subtle atmospheric latitude bands
-      ctx.rotate(0.24);
-      ctx.fillStyle = 'rgba(244, 241, 234, 0.12)';
-      ctx.fillRect(-s.radius, -14, s.radius * 2, 7);
-      ctx.fillStyle = 'rgba(45, 36, 32, 0.34)';
-      ctx.fillRect(-s.radius, 4, s.radius * 2, 9);
-      ctx.fillStyle = 'rgba(224, 169, 109, 0.22)';
-      ctx.fillRect(-s.radius, 18, s.radius * 2, 6);
+      // Surface artwork per planet
+      if (def.kind === 'luna' || def.kind === 'mercurio') {
+        ctx.fillStyle = 'rgba(20, 20, 24, 0.24)';
+        ctx.beginPath();
+        ctx.arc(-radius * 0.3, -radius * 0.18, radius * 0.24, 0, Math.PI * 2);
+        ctx.arc(radius * 0.32, radius * 0.22, radius * 0.22, 0, Math.PI * 2);
+        ctx.arc(radius * 0.1, -radius * 0.42, radius * 0.14, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (def.kind === 'marte') {
+        ctx.fillStyle = 'rgba(244, 241, 234, 0.52)';
+        ctx.beginPath();
+        ctx.ellipse(0, -radius * 0.82, radius * 0.42, radius * 0.18, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(77, 30, 18, 0.32)';
+        ctx.fillRect(-radius, -radius * 0.1, radius * 2, radius * 0.26);
+      } else if (def.kind === 'giove') {
+        ctx.rotate(0.18);
+        ctx.fillStyle = 'rgba(243, 215, 182, 0.36)';
+        ctx.fillRect(-radius, -radius * 0.5, radius * 2, radius * 0.22);
+        ctx.fillStyle = 'rgba(123, 77, 48, 0.38)';
+        ctx.fillRect(-radius, -radius * 0.12, radius * 2, radius * 0.24);
+        ctx.fillStyle = 'rgba(180, 83, 57, 0.88)';
+        ctx.beginPath();
+        ctx.ellipse(radius * 0.28, radius * 0.26, radius * 0.26, radius * 0.14, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (def.kind === 'venere' || def.kind === 'saturno' || def.kind === 'nettuno' || def.kind === 'urano') {
+        ctx.rotate(0.22);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.fillRect(-radius, -radius * 0.42, radius * 2, radius * 0.22);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.18)';
+        ctx.fillRect(-radius, radius * 0.14, radius * 2, radius * 0.24);
+      }
 
-      // Fracture cracks as HP drops
-      if (s.hp < s.maxHp) {
-        const stages = s.maxHp - s.hp;
-        ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
-        ctx.lineWidth = 1.8;
+      // Glowing cracks as HP drops
+      if (c.hp < c.maxHp) {
+        const stages = Math.min(5, c.maxHp - c.hp);
+        ctx.strokeStyle = 'rgba(254, 240, 138, 0.9)';
+        ctx.lineWidth = 1.6;
         for (let d = 0; d < stages; d++) {
-          const a = d * 1.25 + 0.3;
+          const a = d * 1.25 + 0.4;
           ctx.beginPath();
           ctx.moveTo(0, 0);
-          ctx.lineTo(Math.cos(a) * s.radius * 0.55, Math.sin(a) * s.radius * 0.55);
-          ctx.lineTo(Math.cos(a + 0.22) * s.radius * 0.95, Math.sin(a + 0.22) * s.radius * 0.95);
+          ctx.lineTo(Math.cos(a) * radius * 0.58, Math.sin(a) * radius * 0.58);
+          ctx.lineTo(Math.cos(a + 0.2) * radius * 0.96, Math.sin(a + 0.2) * radius * 0.96);
           ctx.stroke();
         }
       }
       ctx.restore();
 
-      // Sphere rim outline
+      // Sphere border
       ctx.strokeStyle = isBreaching
         ? '#FCA5A5'
-        : s.warningActive
+        : c.warningActive
         ? '#EF4444'
-        : '#E0A96D';
+        : def.accentColor;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.arc(0, 0, s.radius, 0, Math.PI * 2);
+      ctx.arc(0, 0, radius, 0, Math.PI * 2);
       ctx.stroke();
 
       // Front half of ring
-      ctx.save();
-      ctx.rotate(ringTilt);
-      ctx.strokeStyle = s.warningActive
-        ? 'rgba(248, 113, 113, 0.82)'
-        : 'rgba(242, 207, 158, 0.82)';
-      ctx.lineWidth = 8;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, s.radius * 1.58, s.radius * 0.42, 0, 0, Math.PI);
-      ctx.stroke();
+      if (def.hasRing) {
+        ctx.save();
+        ctx.rotate(ringTilt);
+        ctx.strokeStyle = c.warningActive ? 'rgba(248,113,113,0.85)' : def.accentColor;
+        ctx.lineWidth = def.kind === 'urano' ? 3.5 : 7;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, radius * 1.56, radius * 0.38, 0, 0, Math.PI);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
-      ctx.strokeStyle = 'rgba(255, 251, 235, 0.4)';
-      ctx.lineWidth = 1.4;
+    // Crisp remaining-hits indicator beneath the planet/galaxy
+    const labelY = radius + 13;
+    if (c.maxHp <= 6) {
+      const gap = 8;
+      const startX = -((c.maxHp - 1) * gap) / 2;
+      for (let h = 0; h < c.maxHp; h++) {
+        ctx.beginPath();
+        ctx.arc(startX + h * gap, labelY, 2.4, 0, Math.PI * 2);
+        ctx.fillStyle = h < c.hp ? def.accentColor : 'rgba(244, 241, 234, 0.2)';
+        ctx.fill();
+      }
+    } else {
+      ctx.font = '600 11px "IBM Plex Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.72)';
+      ctx.fillText(`${c.hp}/${c.maxHp}`, 1, labelY + 1);
+      ctx.fillStyle = def.accentColor;
+      ctx.fillText(`${c.hp}/${c.maxHp}`, 0, labelY);
+    }
+
+    ctx.restore();
+  }
+
+  private renderBonusSun(ctx: CanvasRenderingContext2D, s: BonusSun): void {
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.scale(s.squash, 2 - s.squash);
+
+    const pulse = 1 + Math.sin(this.titleClock * 7) * 0.06;
+    const aura = ctx.createRadialGradient(0, 0, s.radius * 0.5, 0, 0, s.radius * 2.15 * pulse);
+    aura.addColorStop(0, 'rgba(253, 224, 71, 0.62)');
+    aura.addColorStop(0.45, 'rgba(245, 158, 11, 0.24)');
+    aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, s.radius * 2.15 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.rotate(s.rotation);
+    const rays = 12;
+    ctx.fillStyle = s.hitFlash > 0.25 ? '#FFFFFF' : '#FBBF24';
+    for (let r = 0; r < rays; r++) {
+      const a = (r / rays) * Math.PI * 2;
+      const rayLen = r % 2 === 0 ? s.radius * 1.48 : s.radius * 1.28;
       ctx.beginPath();
-      ctx.ellipse(0, 0, s.radius * 1.58, s.radius * 0.42, 0, 0.08, Math.PI - 0.08);
-      ctx.stroke();
-      ctx.restore();
+      ctx.moveTo(Math.cos(a - 0.16) * (s.radius * 0.88), Math.sin(a - 0.16) * (s.radius * 0.88));
+      ctx.lineTo(Math.cos(a) * rayLen, Math.sin(a) * rayLen);
+      ctx.lineTo(Math.cos(a + 0.16) * (s.radius * 0.88), Math.sin(a + 0.16) * (s.radius * 0.88));
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    const sunGrad = ctx.createRadialGradient(
+      -s.radius * 0.25,
+      -s.radius * 0.25,
+      s.radius * 0.1,
+      0,
+      0,
+      s.radius
+    );
+    if (s.hitFlash > 0.25) {
+      sunGrad.addColorStop(0, '#FFFFFF');
+      sunGrad.addColorStop(1, '#FEF08A');
+    } else {
+      sunGrad.addColorStop(0, '#FFFBEB');
+      sunGrad.addColorStop(0.42, '#FDE047');
+      sunGrad.addColorStop(0.85, '#F59E0B');
+      sunGrad.addColorStop(1, '#C2410C');
+    }
+    ctx.fillStyle = sunGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, s.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#FEF3C7';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Compact "3×" power-up cue inside core
+    ctx.font = '700 12px "IBM Plex Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#451A03';
+    ctx.fillText('3×', 0, 1);
+
+    // 3-hit dots beneath
+    const pipGap = 10;
+    const startX = -((s.maxHp - 1) * pipGap) / 2;
+    for (let h = 0; h < s.maxHp; h++) {
+      ctx.beginPath();
+      ctx.arc(startX + h * pipGap, s.radius + 14, 2.8, 0, Math.PI * 2);
+      ctx.fillStyle = h < s.hp ? '#FEF08A' : 'rgba(244, 241, 234, 0.2)';
+      ctx.fill();
     }
 
     ctx.restore();
@@ -2305,7 +2402,6 @@ export class MeteoraEngine {
     ctx.translate(this.shipX, this.shipY + this.shipRecoil + bobY);
     ctx.rotate(this.shipTilt);
 
-    // Thruster exhaust flame
     const flicker = 0.78 + Math.random() * 0.44;
     const thrustBoost = Math.min(1, Math.abs(this.shipVx) / 420);
     const flameLen = (isIdleTitle ? 10 : 12 + thrustBoost * 10) * flicker;
@@ -2322,7 +2418,6 @@ export class MeteoraEngine {
     ctx.closePath();
     ctx.fill();
 
-    // Wing shadows / side engine pods
     ctx.fillStyle = '#2A313D';
     ctx.strokeStyle = '#9BA5B4';
     ctx.lineWidth = 1.2;
@@ -2342,7 +2437,6 @@ export class MeteoraEngine {
     ctx.fill();
     ctx.stroke();
 
-    // Primary interceptor fuselage (warm titanium ivory)
     ctx.fillStyle = '#F4F1EA';
     ctx.strokeStyle = '#1C222D';
     ctx.lineWidth = 1.3;
@@ -2357,7 +2451,6 @@ export class MeteoraEngine {
     ctx.fill();
     ctx.stroke();
 
-    // Solar amber wing stripes
     ctx.fillStyle = '#F59E0B';
     ctx.beginPath();
     ctx.moveTo(-12, 7);
@@ -2373,7 +2466,6 @@ export class MeteoraEngine {
     ctx.closePath();
     ctx.fill();
 
-    // Cockpit visor
     ctx.fillStyle = '#1E293B';
     ctx.beginPath();
     ctx.moveTo(0, -11);
@@ -2383,7 +2475,6 @@ export class MeteoraEngine {
     ctx.closePath();
     ctx.fill();
 
-    // Wing cannon pods glow amber when triple cannon is active
     if (this.tripleCannonTimer > 0 && !isIdleTitle) {
       ctx.fillStyle = '#FDE047';
       ctx.beginPath();
@@ -2392,7 +2483,6 @@ export class MeteoraEngine {
       ctx.fill();
     }
 
-    // Muzzle flash
     if (this.muzzleFlash > 0.05) {
       ctx.globalAlpha = this.muzzleFlash;
       ctx.fillStyle = '#FEF3C7';

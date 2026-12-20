@@ -1,23 +1,27 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw, Trophy, Volume2, VolumeX } from 'lucide-react';
 import { LeaderboardModal } from './components/LeaderboardModal';
+import { LevelCompleteModal } from './components/LevelCompleteModal';
 import { TitleLockup } from './components/TitleLockup';
 import { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import {
   fetchLeaderboardCount,
   fetchLeaderboardPage,
+  getSavedDevicePlayers,
   LeaderboardEntry,
   LeaderboardScope,
   PlayerIdentity,
   recordRunScore,
   registerPlayerName,
+  rememberDevicePlayer,
 } from './firebase/leaderboard';
+import { getCelestialForLevel } from './game/celestial';
 import { MeteoraEngine } from './game/engine';
 import {
+  BONUS_SUN_CONFIG,
   HudSnapshot,
   LEVEL_DURATION_SEC,
   METEOR_LEGEND,
-  SPECIAL_TIERS,
   STARTING_LIVES,
   STORAGE_KEYS,
   TRIPLE_CANNON_DURATION_SEC,
@@ -85,6 +89,10 @@ const INITIAL_HUD: HudSnapshot = {
   isNewRecord: false,
   lives: STARTING_LIVES,
   level: 1,
+  currentDestination: getCelestialForLevel(1),
+  justReachedBody: null,
+  levelRewardedLife: false,
+  nextLevelSpeed: 1.14,
   levelTimeRemainingSec: LEVEL_DURATION_SEC,
   levelProgress: 0,
   speedMultiplier: 1,
@@ -97,12 +105,8 @@ const INITIAL_HUD: HudSnapshot = {
     medio: 0,
     piccolo: 0,
   },
-  destroyedSpecials: {
-    cometa: 0,
-    navicella: 0,
-    pianeta: 0,
-    sole: 0,
-  },
+  destroyedCelestials: 0,
+  destroyedSuns: 0,
   elapsedSec: 0,
   levelBanner: null,
   levelBannerTone: 'amber',
@@ -157,12 +161,21 @@ export default function App() {
   }));
   const [bgFailed, setBgFailed] = useState(false);
 
-  // Player registration state
+  // Player registration & device-remembered profiles
+  const [savedPlayers, setSavedPlayers] = useState<PlayerIdentity[]>(() => {
+    const existing = getSavedDevicePlayers();
+    const active = readSavedPlayer();
+    if (active && !existing.some((p) => p.playerKey === active.playerKey)) {
+      return rememberDevicePlayer(active);
+    }
+    return existing;
+  });
   const [player, setPlayer] = useState<PlayerIdentity | null>(() => readSavedPlayer());
   const [nameInput, setNameInput] = useState('');
   const [editingName, setEditingName] = useState(() => readSavedPlayer() === null);
   const [registering, setRegistering] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
+  const [welcomeBackName, setWelcomeBackName] = useState<string | null>(null);
 
   // Global leaderboard modal state
   const [boardOpen, setBoardOpen] = useState(false);
@@ -271,6 +284,7 @@ export default function App() {
     e.preventDefault();
     if (registering) return;
     setNameError(null);
+    setWelcomeBackName(null);
     setRegistering(true);
     try {
       const res = await registerPlayerName(nameInput);
@@ -278,8 +292,10 @@ export default function App() {
         setNameError(res.error);
         return;
       }
+      setSavedPlayers(rememberDevicePlayer(res.player));
       setPlayer(res.player);
       savePlayer(res.player);
+      setWelcomeBackName(res.returning ? res.player.displayName : null);
       setEditingName(false);
       setNameInput('');
       engineRef.current?.startGame();
@@ -288,6 +304,16 @@ export default function App() {
     } finally {
       setRegistering(false);
     }
+  };
+
+  const handleSelectSavedPlayer = (selected: PlayerIdentity) => {
+    setSavedPlayers(rememberDevicePlayer(selected));
+    setPlayer(selected);
+    savePlayer(selected);
+    setNameError(null);
+    setNameInput('');
+    setWelcomeBackName(selected.displayName);
+    setEditingName(false);
   };
 
   const handleStart = () => {
@@ -301,9 +327,11 @@ export default function App() {
   const handleChangeName = () => {
     setNameError(null);
     setNameInput('');
+    setWelcomeBackName(null);
     setEditingName(true);
   };
 
+  const handleContinueNextLevel = () => engineRef.current?.advanceToNextLevel();
   const handlePause = () => engineRef.current?.pauseGame();
   const handleResume = () => engineRef.current?.resumeGame();
   const handleMenu = () => engineRef.current?.returnToMenu();
@@ -311,6 +339,7 @@ export default function App() {
 
   const isPlaying = hud.state === 'PLAYING';
   const isPaused = hud.state === 'PAUSED';
+  const isLevelComplete = hud.state === 'LEVEL_COMPLETE';
   const isGameOver = hud.state === 'GAME_OVER';
   const isTitle = hud.state === 'TITLE_MENU';
 
@@ -351,8 +380,8 @@ export default function App() {
         />
       </div>
 
-      {/* Active Playing / Paused Minimal Perimeter HUD */}
-      {(isPlaying || isPaused) && (
+      {/* Active Playing / Paused / Inter-level Minimal Perimeter HUD */}
+      {(isPlaying || isPaused || isLevelComplete) && (
         <header
           className="pointer-events-none fixed inset-x-0 top-0 z-10 flex items-start justify-between px-4 sm:px-7"
           style={{ paddingTop: 'max(0.9rem, env(safe-area-inset-top))' }}
@@ -437,8 +466,12 @@ export default function App() {
           {/* Top-right Level, 1-min Progress, Speed & Controls */}
           <div className="flex items-start gap-3 sm:gap-7">
             <div className="flex flex-col items-end">
-              <div className="flex items-baseline gap-2 text-[11px] font-medium tracking-[0.05em] text-[#B8B2A6] tabular-nums">
+              <div className="flex items-baseline gap-1.5 sm:gap-2 text-[11px] font-medium tracking-[0.04em] text-[#B8B2A6] tabular-nums">
                 <span>Liv. {hud.level}</span>
+                <span aria-hidden="true">·</span>
+                <span className="max-w-[96px] sm:max-w-[140px] truncate text-[#E5E0D5]">
+                  {hud.currentDestination.name}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono">{formatDuration(hud.levelTimeRemainingSec)}</span>
               </div>
@@ -544,17 +577,44 @@ export default function App() {
             <TitleLockup />
 
             <p className="mt-3 max-w-md text-[15px] leading-relaxed text-[#C7C2B8]">
-              Hai 3 vite per fermare i meteoriti. Ogni 5 livelli +1 vita e nuovi pericoli; colpisci
-              il piccolo sole per il triplo cannone.
+              Hai 3 vite per raggiungere la Luna, i pianeti e le galassie. Ogni nuovo corpo celeste
+              si unisce ai meteoriti; colpisci il sole bonus per il triplo cannone.
             </p>
 
-            {/* Name Registration OR Returning Player Play Action */}
+            {/* Name Registration / Saved Device Profiles OR Returning Player Play Action */}
             {editingName || !player ? (
               <form
                 onSubmit={handleRegisterAndPlay}
                 className="mt-7 flex w-full max-w-sm flex-col items-center gap-2.5"
                 noValidate
               >
+                {savedPlayers.length > 0 && (
+                  <div className="mb-1 flex w-full flex-col items-center gap-2">
+                    <span className="text-[11px] font-medium tracking-[0.05em] text-[#9C968A]">
+                      Profili su questo dispositivo
+                    </span>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {savedPlayers.map((saved) => {
+                        const isActive = player?.playerKey === saved.playerKey;
+                        return (
+                          <button
+                            key={saved.playerKey}
+                            type="button"
+                            onClick={() => handleSelectSavedPlayer(saved)}
+                            className={`h-11 sm:h-9 rounded-lg border px-3.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                              isActive
+                                ? 'border-[#F59E0B] bg-[#F59E0B]/15 text-[#FDE68A]'
+                                : 'border-white/14 bg-[#121720]/85 text-[#E5E0D5] hover:border-amber-400/50 hover:text-[#FBBF24]'
+                            }`}
+                          >
+                            {saved.displayName}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex w-full gap-2">
                   <input
                     type="text"
@@ -563,7 +623,9 @@ export default function App() {
                       setNameInput(e.target.value);
                       if (nameError) setNameError(null);
                     }}
-                    placeholder="Inserisci il tuo nome"
+                    placeholder={
+                      savedPlayers.length > 0 ? 'Nuovo nome o già tuo' : 'Inserisci il tuo nome'
+                    }
                     aria-label="Nome giocatore"
                     maxLength={20}
                     autoFocus
@@ -585,7 +647,7 @@ export default function App() {
                   </p>
                 ) : (
                   <p className="text-xs text-[#8E897E]">
-                    Il nome deve essere unico per entrare nella classifica generale.
+                    Il dispositivo ricorda i tuoi nomi: non serve registrarli ogni volta.
                   </p>
                 )}
 
@@ -612,9 +674,10 @@ export default function App() {
                   Gioca
                 </button>
 
-                <div className="flex items-center gap-2.5 text-xs text-[#9C968A]">
+                <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-[#9C968A]">
                   <span>
-                    Giocatore: <strong className="font-medium text-[#E5E0D5]">{player.displayName}</strong>
+                    {welcomeBackName === player.displayName ? 'Bentornato,' : 'Pilota:'}{' '}
+                    <strong className="font-medium text-[#E5E0D5]">{player.displayName}</strong>
                   </span>
                   <span aria-hidden="true">·</span>
                   <button
@@ -622,7 +685,7 @@ export default function App() {
                     onClick={handleChangeName}
                     className="text-[#FBBF24] underline-offset-4 hover:underline cursor-pointer"
                   >
-                    Cambia nome
+                    {savedPlayers.length > 1 ? 'Cambia profilo' : 'Nuovo / Cambia nome'}
                   </button>
                 </div>
               </div>
@@ -707,6 +770,19 @@ export default function App() {
         </div>
       )}
 
+      {/* Level Complete Pause Modal (manual confirmation to proceed) */}
+      <LevelCompleteModal
+        open={isLevelComplete}
+        completedLevel={hud.level}
+        reachedBody={hud.justReachedBody}
+        nextDestination={getCelestialForLevel(hud.level + 1)}
+        rewardedLife={hud.levelRewardedLife}
+        score={hud.score}
+        lives={hud.lives}
+        nextSpeed={hud.nextLevelSpeed}
+        onContinue={handleContinueNextLevel}
+      />
+
       {/* Game Over Modal */}
       {isGameOver && (
         <div
@@ -777,7 +853,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Breakdown by size & special tier */}
+            {/* Breakdown by size, celestial bodies & bonus suns */}
             <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-[11px] font-mono text-[#9C968A] tabular-nums">
               {METEOR_LEGEND.map((item) => (
                 <span key={item.id}>
@@ -785,15 +861,15 @@ export default function App() {
                   {hud.destroyedByTier[item.id]}
                 </span>
               ))}
-              {(['cometa', 'navicella', 'pianeta', 'sole'] as const).map((k) =>
-                hud.destroyedSpecials[k] > 0 ? (
-                  <span key={k}>
-                    <span style={{ color: SPECIAL_TIERS[k].accent }}>
-                      {SPECIAL_TIERS[k].label.slice(0, 3)}.
-                    </span>{' '}
-                    {hud.destroyedSpecials[k]}
-                  </span>
-                ) : null
+              {hud.destroyedCelestials > 0 && (
+                <span>
+                  <span className="text-[#C4B5FD]">Cor.</span> {hud.destroyedCelestials}
+                </span>
+              )}
+              {hud.destroyedSuns > 0 && (
+                <span>
+                  <span style={{ color: BONUS_SUN_CONFIG.accent }}>Sol.</span> {hud.destroyedSuns}
+                </span>
               )}
             </div>
 

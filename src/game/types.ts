@@ -1,4 +1,11 @@
-export type GameState = 'TITLE_MENU' | 'PLAYING' | 'PAUSED' | 'GAME_OVER';
+import type { CelestialBodyDef } from './celestial';
+
+export type GameState =
+  | 'TITLE_MENU'
+  | 'PLAYING'
+  | 'PAUSED'
+  | 'LEVEL_COMPLETE'
+  | 'GAME_OVER';
 
 export type MeteorSize = 'colosso' | 'grande' | 'medio' | 'piccolo';
 
@@ -101,77 +108,19 @@ export const METEOR_TIERS: Record<MeteorSize, MeteorTierConfig> = {
   },
 };
 
-export type SpecialKind = 'cometa' | 'navicella' | 'pianeta' | 'sole';
+export type SpecialKind = 'sole';
 
-export type TargetKind = MeteorSize | SpecialKind;
-
-export interface SpecialTierConfig {
-  id: SpecialKind;
-  label: string;
-  unlockLevel: number;
-  points: number;
-  radius: number;
-  hp: number;
-  speedFactor: number;
-  accent: string;
-  hitstopSec: number;
-  shake: number;
-  particleCount: number;
-}
-
-export const SPECIAL_TIERS: Record<SpecialKind, SpecialTierConfig> = {
-  cometa: {
-    id: 'cometa',
-    label: 'Cometa',
-    unlockLevel: 5,
-    points: 350,
-    radius: 22,
-    hp: 1,
-    speedFactor: 1.38,
-    accent: '#93C5FD',
-    hitstopSec: 0.025,
-    shake: 6,
-    particleCount: 24,
-  },
-  navicella: {
-    id: 'navicella',
-    label: 'Navicella',
-    unlockLevel: 10,
-    points: 500,
-    radius: 24,
-    hp: 2,
-    speedFactor: 0.96,
-    accent: '#F87171',
-    hitstopSec: 0.04,
-    shake: 9,
-    particleCount: 28,
-  },
-  pianeta: {
-    id: 'pianeta',
-    label: 'Planetoide',
-    unlockLevel: 15,
-    points: 750,
-    radius: 42,
-    hp: 5,
-    speedFactor: 0.56,
-    accent: '#E0A96D',
-    hitstopSec: 0.06,
-    shake: 14,
-    particleCount: 40,
-  },
-  sole: {
-    id: 'sole',
-    label: 'Sole',
-    unlockLevel: 1,
-    points: 400,
-    radius: 28,
-    hp: 3,
-    speedFactor: 0.72,
-    accent: '#FCD34D',
-    hitstopSec: 0.055,
-    shake: 12,
-    particleCount: 38,
-  },
+export const BONUS_SUN_CONFIG = {
+  id: 'sole' as const,
+  label: 'Sole bonus',
+  points: 400,
+  radius: 28,
+  hp: 3,
+  speedFactor: 0.72,
+  accent: '#FCD34D',
+  hitstopSec: 0.055,
+  shake: 12,
+  particleCount: 38,
 };
 
 export const LEVEL_DURATION_SEC = 60;
@@ -198,6 +147,10 @@ export interface HudSnapshot {
   isNewRecord: boolean;
   lives: number;
   level: number;
+  currentDestination: CelestialBodyDef;
+  justReachedBody: CelestialBodyDef | null;
+  levelRewardedLife: boolean;
+  nextLevelSpeed: number;
   levelTimeRemainingSec: number;
   levelProgress: number;
   speedMultiplier: number;
@@ -205,7 +158,8 @@ export interface HudSnapshot {
   tripleCannonSec: number;
   destroyed: number;
   destroyedByTier: Record<MeteorSize, number>;
-  destroyedSpecials: Record<SpecialKind, number>;
+  destroyedCelestials: number;
+  destroyedSuns: number;
   elapsedSec: number;
   levelBanner: string | null;
   levelBannerTone: 'amber' | 'bonus';
@@ -219,4 +173,5 @@ export const STORAGE_KEYS = {
   highScore: 'meteora_highscore_v1',
   muted: 'meteora_muted_v1',
   player: 'meteora_player_v1',
+  savedPlayers: 'meteora_saved_players_v1',
 } as const;

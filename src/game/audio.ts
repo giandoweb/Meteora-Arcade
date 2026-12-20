@@ -296,6 +296,75 @@ export class SoundEngine {
     });
   }
 
+  public playCelestialArrival(bonusLife: boolean): void {
+    if (!this.canPlay() || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = bonusLife
+      ? [392, 493.88, 587.33, 783.99, 987.77]
+      : [392, 493.88, 587.33, 783.99];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.09;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.09, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.48);
+    });
+  }
+
+  public playCelestialBreak(isGalaxy: boolean): void {
+    if (!this.canPlay() || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const baseFreq = isGalaxy ? 140 : 108;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(baseFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(34, now + 0.42);
+    g.gain.setValueAtTime(0.2, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
+    osc.connect(g);
+    g.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.46);
+
+    const shimmer = this.ctx.createOscillator();
+    const sg = this.ctx.createGain();
+    shimmer.type = 'sine';
+    shimmer.frequency.setValueAtTime(isGalaxy ? 660 : 520, now + 0.03);
+    shimmer.frequency.exponentialRampToValueAtTime(isGalaxy ? 1320 : 880, now + 0.24);
+    sg.gain.setValueAtTime(0.075, now + 0.03);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+    shimmer.connect(sg);
+    sg.connect(this.ctx.destination);
+    shimmer.start(now + 0.03);
+    shimmer.stop(now + 0.32);
+
+    if (this.noiseBuffer) {
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+      const nFilter = this.ctx.createBiquadFilter();
+      nFilter.type = 'lowpass';
+      nFilter.frequency.setValueAtTime(920, now);
+      nFilter.frequency.exponentialRampToValueAtTime(160, now + 0.38);
+      const nGain = this.ctx.createGain();
+      nGain.gain.setValueAtTime(0.14, now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+      noise.connect(nFilter);
+      nFilter.connect(nGain);
+      nGain.connect(this.ctx.destination);
+      noise.start(now);
+      noise.stop(now + 0.42);
+    }
+  }
+
   public playSpecialBreak(kind: 'cometa' | 'navicella' | 'pianeta' | 'sole'): void {
     if (!this.canPlay() || !this.ctx) return;
     const now = this.ctx.currentTime;
