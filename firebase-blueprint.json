@@ -1,0 +1,64 @@
+{
+  "entities": {
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public arcade leaderboard profile for a unique registered player name. Stores only nickname, high score, best level, games played, and server timestamps (no PII).",
+      "type": "object",
+      "properties": {
+        "playerKey": {
+          "type": "string",
+          "description": "Normalized unique lowercase slug used as document ID.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9][a-z0-9_-]*$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Player chosen display nickname.",
+          "minLength": 2,
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9À-ÿ _-]+$"
+        },
+        "bestScore": {
+          "type": "integer",
+          "description": "Highest score achieved by this player across all runs."
+        },
+        "bestLevel": {
+          "type": "integer",
+          "description": "Highest level reached by this player."
+        },
+        "gamesPlayed": {
+          "type": "integer",
+          "description": "Total completed runs recorded for this player."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial player name registration."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of most recent completed run update."
+        }
+      },
+      "required": [
+        "playerKey",
+        "displayName",
+        "bestScore",
+        "bestLevel",
+        "gamesPlayed",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/leaderboard/{playerKey}": {
+      "schema": {
+        "$ref": "#/entities/LeaderboardEntry"
+      },
+      "description": "Global unique-name arcade leaderboard shared across all players."
+    }
+  }
+}

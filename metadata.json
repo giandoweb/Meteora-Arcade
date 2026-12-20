@@ -1,0 +1,6 @@
+{
+  "name": "METEORA",
+  "description": "Gioco arcade spaziale: sposta la navicella e distruggi i meteoriti in discesa prima che raggiungano il fondo. I meteoriti più piccoli valgono più punti.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,103 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPlayerKey(id) {
+      return id is string
+        && id.size() >= 2
+        && id.size() <= 24
+        && id.matches('^[a-z0-9][a-z0-9_-]*$');
+    }
+
+    function isValidLeaderboardEntry(data, docId) {
+      return data.keys().hasAll([
+          'playerKey',
+          'displayName',
+          'bestScore',
+          'bestLevel',
+          'gamesPlayed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'playerKey',
+          'displayName',
+          'bestScore',
+          'bestLevel',
+          'gamesPlayed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.playerKey is string
+        && data.playerKey == docId
+        && isValidPlayerKey(data.playerKey)
+        && data.displayName is string
+        && data.displayName.size() >= 2
+        && data.displayName.size() <= 20
+        && data.displayName.matches('^[a-zA-Z0-9À-ÿ _-]+$')
+        && data.bestScore is int
+        && data.bestScore >= 0
+        && data.bestScore <= 10000000
+        && data.bestLevel is int
+        && data.bestLevel >= 1
+        && data.bestLevel <= 999
+        && data.gamesPlayed is int
+        && data.gamesPlayed >= 0
+        && data.gamesPlayed <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Public global arcade leaderboard (nickname + numeric score only, zero PII)
+    match /leaderboard/{playerKey} {
+      allow get: if isValidPlayerKey(playerKey);
+
+      allow list: if resource.data.bestScore >= 0
+        && request.query.limit <= 100;
+
+      // Register a brand-new unique player name at 0 score / level 1
+      allow create: if isValidPlayerKey(playerKey)
+        && isValidLeaderboardEntry(incoming(), playerKey)
+        && incoming().bestScore == 0
+        && incoming().bestLevel == 1
+        && incoming().gamesPlayed == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Action: record completed run with strictly monotonic bestScore/bestLevel and +1 gamesPlayed
+      allow update: if isValidPlayerKey(playerKey)
+        && isValidLeaderboardEntry(incoming(), playerKey)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'bestScore',
+          'bestLevel',
+          'gamesPlayed',
+          'updatedAt'
+        ])
+        && incoming().playerKey == existing().playerKey
+        && incoming().displayName == existing().displayName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().gamesPlayed == existing().gamesPlayed + 1
+        && incoming().bestScore >= existing().bestScore
+        && incoming().bestScore <= existing().bestScore + 500000
+        && incoming().bestLevel >= existing().bestLevel
+        && incoming().bestLevel <= existing().bestLevel + 200;
+
+      // Registered names and scores cannot be deleted from clients
+      allow delete: if false;
+    }
+  }
+}
