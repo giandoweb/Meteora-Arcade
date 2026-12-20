@@ -718,7 +718,7 @@ export default function App() {
             </div>
 
             <p className="mt-5 font-mono text-[11px] sm:text-xs tracking-[0.02em] text-[#8E897E]">
-              ← → / A D Muovi · Spazio / Click Spara · Trascina su touch · Esc Pausa
+              ← → / A D Muovi · Spazio / Click Spara (-1 pt/colpo) · Trascina su touch · Esc Pausa
             </p>
           </div>
         </main>

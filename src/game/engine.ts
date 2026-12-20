@@ -1078,6 +1078,10 @@ export class MeteoraEngine {
       });
     }
 
+    if (this.score > 0) {
+      this.score = Math.max(0, this.score - 1);
+    }
+
     this.shipRecoil = isTriple ? 6.5 : 5.5;
     this.muzzleFlash = 1;
     this.sound.playShoot();
@@ -1811,6 +1815,9 @@ export class MeteoraEngine {
     }
 
     this.renderStars(ctx);
+    if (this.state !== 'TITLE_MENU') {
+      this.renderDestinationBackdrop(ctx);
+    }
     this.renderOrbitalFrame(ctx);
     this.renderDefenseLine(ctx);
 
@@ -2100,20 +2107,76 @@ export class MeteoraEngine {
     ctx.restore();
   }
 
-  private renderCelestial(
-    ctx: CanvasRenderingContext2D,
-    c: CelestialEntity,
-    isBreaching: boolean
-  ): void {
-    const { def, radius } = c;
+  private renderDestinationBackdrop(ctx: CanvasRenderingContext2D): void {
+    const dest = getCelestialForLevel(this.level);
+    const progress =
+      this.state === 'LEVEL_COMPLETE'
+        ? 1
+        : Math.max(0, Math.min(1, this.levelElapsedSec / LEVEL_DURATION_SEC));
+    const eased = Math.pow(progress, 1.18);
+
+    const minDim = Math.min(this.width, this.height);
+    const ringFactor = dest.hasRing ? 0.8 : 1;
+    const minRadius = Math.max(24, minDim * 0.07) * ringFactor;
+    const maxRadius = Math.min(250, minDim * 0.34) * ringFactor;
+    const radius = minRadius + (maxRadius - minRadius) * eased;
+
+    // Alternate sides between levels and slide gently inward from the outer edge
+    const side = this.level % 2 === 1 ? 1 : -1;
+    const startOffset = radius * 0.85;
+    const endOffset = radius * 0.22;
+    const edgeOffset = startOffset + (endOffset - startOffset) * eased;
+    const cx = side > 0 ? this.width + edgeOffset : -edgeOffset;
+    const cy = this.height * 0.36;
+
+    // Very soft transparency so it stays clearly distinct from active targets
+    const alpha = 0.025 + eased * 0.065;
+    const rotation =
+      this.titleClock * (dest.isGalaxy ? 0.07 : dest.kind === 'sole_corpo' ? 0.035 : 0.02);
+
     ctx.save();
-    ctx.translate(c.x, c.y);
-    ctx.scale(c.squash, 2 - c.squash);
+    ctx.translate(cx, cy);
+    ctx.globalAlpha = alpha;
+
+    const aura = ctx.createRadialGradient(0, 0, radius * 0.3, 0, 0, radius * 1.85);
+    aura.addColorStop(0, `${dest.primaryColor}28`);
+    aura.addColorStop(0.55, `${dest.secondaryColor}12`);
+    aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 1.85, 0, Math.PI * 2);
+    ctx.fill();
+
+    this.drawCelestialArtwork(ctx, dest, radius, rotation, {
+      isBreaching: false,
+      hitFlash: 0,
+      warningActive: false,
+      cracks: 0,
+      ringScale: Math.max(1, radius / 36),
+    });
+
+    ctx.restore();
+  }
+
+  private drawCelestialArtwork(
+    ctx: CanvasRenderingContext2D,
+    def: CelestialBodyDef,
+    radius: number,
+    rotation: number,
+    opts: {
+      isBreaching: boolean;
+      hitFlash: number;
+      warningActive: boolean;
+      cracks: number;
+      ringScale: number;
+    }
+  ): void {
+    const { isBreaching, hitFlash, warningActive, cracks, ringScale } = opts;
 
     if (def.isGalaxy) {
       // Swirling spiral galaxy disk
       ctx.save();
-      ctx.rotate(c.rotation);
+      ctx.rotate(rotation);
 
       const halo = ctx.createRadialGradient(0, 0, radius * 0.1, 0, 0, radius * 1.35);
       halo.addColorStop(0, def.accentColor);
@@ -2126,18 +2189,17 @@ export class MeteoraEngine {
       ctx.fill();
 
       // 3 spiral arms
-      ctx.lineWidth = 4.5;
+      ctx.lineWidth = Math.max(3, 4.5 * Math.min(2.6, ringScale));
       ctx.lineCap = 'round';
       for (let arm = 0; arm < 3; arm++) {
         ctx.save();
         ctx.rotate((arm * Math.PI * 2) / 3);
-        ctx.strokeStyle = c.hitFlash > 0.25 ? '#FFFFFF' : def.primaryColor;
-        ctx.globalAlpha = 0.78;
+        ctx.strokeStyle = hitFlash > 0.25 ? '#FFFFFF' : def.primaryColor;
         ctx.beginPath();
         for (let t = 0; t <= 16; t++) {
           const frac = t / 16;
           const ang = frac * 2.2;
-          const r = 5 + frac * (radius * 0.95);
+          const r = radius * 0.12 + frac * (radius * 0.95);
           const px = Math.cos(ang) * r;
           const py = Math.sin(ang) * r;
           if (t === 0) ctx.moveTo(px, py);
@@ -2146,7 +2208,6 @@ export class MeteoraEngine {
         ctx.stroke();
         ctx.restore();
       }
-      ctx.globalAlpha = 1;
 
       // Bright galactic nucleus
       ctx.fillStyle = isBreaching ? '#FCA5A5' : '#FFFBEB';
@@ -2155,146 +2216,171 @@ export class MeteoraEngine {
       ctx.fill();
       ctx.restore();
 
-      if (c.warningActive) {
+      if (warningActive) {
         ctx.strokeStyle = '#EF4444';
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.arc(0, 0, radius * 1.05, 0, Math.PI * 2);
         ctx.stroke();
       }
-    } else {
-      const ringTilt = def.kind === 'urano' ? 1.15 : -0.32;
+      return;
+    }
 
-      // Back half of ring (Saturno / Urano)
-      if (def.hasRing) {
-        ctx.save();
-        ctx.rotate(ringTilt);
-        ctx.strokeStyle = c.warningActive ? 'rgba(239,68,68,0.68)' : `${def.accentColor}99`;
-        ctx.lineWidth = def.kind === 'urano' ? 3.5 : 7;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, radius * 1.56, radius * 0.38, 0, Math.PI, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
+    const ringTilt = def.kind === 'urano' ? 1.15 : -0.32;
+    const ringLineWidth = (def.kind === 'urano' ? 3.5 : 7) * ringScale;
 
-      // Solar prominence rays if Sole planet body
-      if (def.kind === 'sole_corpo') {
-        ctx.save();
-        ctx.rotate(c.rotation);
-        ctx.fillStyle = c.hitFlash > 0.25 ? '#FFFFFF' : def.primaryColor;
-        for (let r = 0; r < 12; r++) {
-          const a = (r / 12) * Math.PI * 2;
-          const rLen = r % 2 === 0 ? radius * 1.38 : radius * 1.2;
-          ctx.beginPath();
-          ctx.moveTo(Math.cos(a - 0.14) * radius * 0.9, Math.sin(a - 0.14) * radius * 0.9);
-          ctx.lineTo(Math.cos(a) * rLen, Math.sin(a) * rLen);
-          ctx.lineTo(Math.cos(a + 0.14) * radius * 0.9, Math.sin(a + 0.14) * radius * 0.9);
-          ctx.closePath();
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-
-      // Clipped sphere with custom planetary details
+    // Back half of ring (Saturno / Urano)
+    if (def.hasRing) {
       ctx.save();
+      ctx.rotate(ringTilt);
+      ctx.strokeStyle = warningActive ? 'rgba(239,68,68,0.68)' : `${def.accentColor}99`;
+      ctx.lineWidth = ringLineWidth;
       ctx.beginPath();
-      ctx.arc(0, 0, radius, 0, Math.PI * 2);
-      ctx.clip();
+      ctx.ellipse(0, 0, radius * 1.56, radius * 0.38, 0, Math.PI, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
 
-      const grad = ctx.createRadialGradient(
-        -radius * 0.34,
-        -radius * 0.34,
-        radius * 0.08,
-        0,
-        0,
-        radius * 1.1
-      );
-      if (isBreaching) {
-        grad.addColorStop(0, '#FCA5A5');
-        grad.addColorStop(1, '#7F1D1D');
-      } else if (c.hitFlash > 0.25) {
-        grad.addColorStop(0, '#FFFFFF');
-        grad.addColorStop(1, '#FBBF24');
-      } else {
-        grad.addColorStop(0, def.accentColor);
-        grad.addColorStop(0.45, def.primaryColor);
-        grad.addColorStop(1, def.secondaryColor);
-      }
-      ctx.fillStyle = grad;
-      ctx.fillRect(-radius, -radius, radius * 2, radius * 2);
-
-      // Surface artwork per planet
-      if (def.kind === 'luna' || def.kind === 'mercurio') {
-        ctx.fillStyle = 'rgba(20, 20, 24, 0.24)';
+    // Solar prominence rays if Sole planet body
+    if (def.kind === 'sole_corpo') {
+      ctx.save();
+      ctx.rotate(rotation);
+      ctx.fillStyle = hitFlash > 0.25 ? '#FFFFFF' : def.primaryColor;
+      for (let r = 0; r < 12; r++) {
+        const a = (r / 12) * Math.PI * 2;
+        const rLen = r % 2 === 0 ? radius * 1.38 : radius * 1.2;
         ctx.beginPath();
-        ctx.arc(-radius * 0.3, -radius * 0.18, radius * 0.24, 0, Math.PI * 2);
-        ctx.arc(radius * 0.32, radius * 0.22, radius * 0.22, 0, Math.PI * 2);
-        ctx.arc(radius * 0.1, -radius * 0.42, radius * 0.14, 0, Math.PI * 2);
+        ctx.moveTo(Math.cos(a - 0.14) * radius * 0.9, Math.sin(a - 0.14) * radius * 0.9);
+        ctx.lineTo(Math.cos(a) * rLen, Math.sin(a) * rLen);
+        ctx.lineTo(Math.cos(a + 0.14) * radius * 0.9, Math.sin(a + 0.14) * radius * 0.9);
+        ctx.closePath();
         ctx.fill();
-      } else if (def.kind === 'marte') {
-        ctx.fillStyle = 'rgba(244, 241, 234, 0.52)';
-        ctx.beginPath();
-        ctx.ellipse(0, -radius * 0.82, radius * 0.42, radius * 0.18, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = 'rgba(77, 30, 18, 0.32)';
-        ctx.fillRect(-radius, -radius * 0.1, radius * 2, radius * 0.26);
-      } else if (def.kind === 'giove') {
-        ctx.rotate(0.18);
-        ctx.fillStyle = 'rgba(243, 215, 182, 0.36)';
-        ctx.fillRect(-radius, -radius * 0.5, radius * 2, radius * 0.22);
-        ctx.fillStyle = 'rgba(123, 77, 48, 0.38)';
-        ctx.fillRect(-radius, -radius * 0.12, radius * 2, radius * 0.24);
-        ctx.fillStyle = 'rgba(180, 83, 57, 0.88)';
-        ctx.beginPath();
-        ctx.ellipse(radius * 0.28, radius * 0.26, radius * 0.26, radius * 0.14, 0, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (def.kind === 'venere' || def.kind === 'saturno' || def.kind === 'nettuno' || def.kind === 'urano') {
-        ctx.rotate(0.22);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-        ctx.fillRect(-radius, -radius * 0.42, radius * 2, radius * 0.22);
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.18)';
-        ctx.fillRect(-radius, radius * 0.14, radius * 2, radius * 0.24);
-      }
-
-      // Glowing cracks as HP drops
-      if (c.hp < c.maxHp) {
-        const stages = Math.min(5, c.maxHp - c.hp);
-        ctx.strokeStyle = 'rgba(254, 240, 138, 0.9)';
-        ctx.lineWidth = 1.6;
-        for (let d = 0; d < stages; d++) {
-          const a = d * 1.25 + 0.4;
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          ctx.lineTo(Math.cos(a) * radius * 0.58, Math.sin(a) * radius * 0.58);
-          ctx.lineTo(Math.cos(a + 0.2) * radius * 0.96, Math.sin(a + 0.2) * radius * 0.96);
-          ctx.stroke();
-        }
       }
       ctx.restore();
+    }
 
-      // Sphere border
-      ctx.strokeStyle = isBreaching
-        ? '#FCA5A5'
-        : c.warningActive
-        ? '#EF4444'
-        : def.accentColor;
-      ctx.lineWidth = 1.6;
+    // Clipped sphere with custom planetary details
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.clip();
+
+    const grad = ctx.createRadialGradient(
+      -radius * 0.34,
+      -radius * 0.34,
+      radius * 0.08,
+      0,
+      0,
+      radius * 1.1
+    );
+    if (isBreaching) {
+      grad.addColorStop(0, '#FCA5A5');
+      grad.addColorStop(1, '#7F1D1D');
+    } else if (hitFlash > 0.25) {
+      grad.addColorStop(0, '#FFFFFF');
+      grad.addColorStop(1, '#FBBF24');
+    } else {
+      grad.addColorStop(0, def.accentColor);
+      grad.addColorStop(0.45, def.primaryColor);
+      grad.addColorStop(1, def.secondaryColor);
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(-radius, -radius, radius * 2, radius * 2);
+
+    // Surface artwork per planet
+    if (def.kind === 'luna' || def.kind === 'mercurio') {
+      ctx.fillStyle = 'rgba(20, 20, 24, 0.24)';
       ctx.beginPath();
-      ctx.arc(0, 0, radius, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.arc(-radius * 0.3, -radius * 0.18, radius * 0.24, 0, Math.PI * 2);
+      ctx.arc(radius * 0.32, radius * 0.22, radius * 0.22, 0, Math.PI * 2);
+      ctx.arc(radius * 0.1, -radius * 0.42, radius * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (def.kind === 'marte') {
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.52)';
+      ctx.beginPath();
+      ctx.ellipse(0, -radius * 0.82, radius * 0.42, radius * 0.18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(77, 30, 18, 0.32)';
+      ctx.fillRect(-radius, -radius * 0.1, radius * 2, radius * 0.26);
+    } else if (def.kind === 'giove') {
+      ctx.rotate(0.18);
+      ctx.fillStyle = 'rgba(243, 215, 182, 0.36)';
+      ctx.fillRect(-radius, -radius * 0.5, radius * 2, radius * 0.22);
+      ctx.fillStyle = 'rgba(123, 77, 48, 0.38)';
+      ctx.fillRect(-radius, -radius * 0.12, radius * 2, radius * 0.24);
+      ctx.fillStyle = 'rgba(180, 83, 57, 0.88)';
+      ctx.beginPath();
+      ctx.ellipse(radius * 0.28, radius * 0.26, radius * 0.26, radius * 0.14, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (
+      def.kind === 'venere' ||
+      def.kind === 'saturno' ||
+      def.kind === 'nettuno' ||
+      def.kind === 'urano'
+    ) {
+      ctx.rotate(0.22);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.fillRect(-radius, -radius * 0.42, radius * 2, radius * 0.22);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.18)';
+      ctx.fillRect(-radius, radius * 0.14, radius * 2, radius * 0.24);
+    }
 
-      // Front half of ring
-      if (def.hasRing) {
-        ctx.save();
-        ctx.rotate(ringTilt);
-        ctx.strokeStyle = c.warningActive ? 'rgba(248,113,113,0.85)' : def.accentColor;
-        ctx.lineWidth = def.kind === 'urano' ? 3.5 : 7;
+    // Glowing cracks as HP drops
+    if (cracks > 0) {
+      ctx.strokeStyle = 'rgba(254, 240, 138, 0.9)';
+      ctx.lineWidth = 1.6;
+      for (let d = 0; d < cracks; d++) {
+        const a = d * 1.25 + 0.4;
         ctx.beginPath();
-        ctx.ellipse(0, 0, radius * 1.56, radius * 0.38, 0, 0, Math.PI);
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(a) * radius * 0.58, Math.sin(a) * radius * 0.58);
+        ctx.lineTo(Math.cos(a + 0.2) * radius * 0.96, Math.sin(a + 0.2) * radius * 0.96);
         ctx.stroke();
-        ctx.restore();
       }
     }
+    ctx.restore();
+
+    // Sphere border
+    ctx.strokeStyle = isBreaching
+      ? '#FCA5A5'
+      : warningActive
+      ? '#EF4444'
+      : def.accentColor;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Front half of ring
+    if (def.hasRing) {
+      ctx.save();
+      ctx.rotate(ringTilt);
+      ctx.strokeStyle = warningActive ? 'rgba(248,113,113,0.85)' : def.accentColor;
+      ctx.lineWidth = ringLineWidth;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.56, radius * 0.38, 0, 0, Math.PI);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private renderCelestial(
+    ctx: CanvasRenderingContext2D,
+    c: CelestialEntity,
+    isBreaching: boolean
+  ): void {
+    const { def, radius } = c;
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.scale(c.squash, 2 - c.squash);
+
+    this.drawCelestialArtwork(ctx, def, radius, c.rotation, {
+      isBreaching,
+      hitFlash: c.hitFlash,
+      warningActive: c.warningActive,
+      cracks: c.hp < c.maxHp ? Math.min(5, c.maxHp - c.hp) : 0,
+      ringScale: 1,
+    });
 
     // Crisp remaining-hits indicator beneath the planet/galaxy
     const labelY = radius + 13;
