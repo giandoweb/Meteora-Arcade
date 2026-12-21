@@ -99,5 +99,25 @@ service cloud.firestore {
       // Registered names and scores cannot be deleted from clients
       allow delete: if false;
     }
+
+    // Immutable, non-listable salted SHA-256 password verifiers (zero plaintext, zero PII)
+    match /player_auth/{playerKey} {
+      allow get: if isValidPlayerKey(playerKey);
+      allow list: if false;
+
+      allow create: if isValidPlayerKey(playerKey)
+        && incoming().keys().hasAll(['playerKey', 'salt', 'hash', 'createdAt'])
+        && incoming().keys().hasOnly(['playerKey', 'salt', 'hash', 'createdAt'])
+        && incoming().playerKey == playerKey
+        && incoming().salt is string
+        && incoming().salt.size() >= 16
+        && incoming().salt.size() <= 64
+        && incoming().hash is string
+        && incoming().hash.size() == 64
+        && incoming().hash.matches('^[0-9a-f]{64}$')
+        && incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
   }
 }

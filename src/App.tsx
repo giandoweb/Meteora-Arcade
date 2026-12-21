@@ -2,15 +2,20 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw, Trophy, Volume2, VolumeX } from 'lucide-react';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { LevelCompleteModal } from './components/LevelCompleteModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { TitleLockup } from './components/TitleLockup';
 import { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import {
+  checkPlayerHasPassword,
   fetchLeaderboardCount,
   fetchLeaderboardPage,
   getSavedDevicePlayers,
+  hydrateDevicePlayers,
   LeaderboardEntry,
   LeaderboardScope,
   PlayerIdentity,
+  protectPlayerWithPassword,
+  readActiveDevicePlayer,
   recordRunScore,
   registerPlayerName,
   rememberDevicePlayer,
@@ -161,21 +166,36 @@ export default function App() {
   }));
   const [bgFailed, setBgFailed] = useState(false);
 
-  // Player registration & device-remembered profiles
+  // Player registration & multi-layer device-remembered profiles
   const [savedPlayers, setSavedPlayers] = useState<PlayerIdentity[]>(() => {
     const existing = getSavedDevicePlayers();
-    const active = readSavedPlayer();
+    const active = readActiveDevicePlayer() ?? readSavedPlayer();
     if (active && !existing.some((p) => p.playerKey === active.playerKey)) {
       return rememberDevicePlayer(active);
     }
     return existing;
   });
-  const [player, setPlayer] = useState<PlayerIdentity | null>(() => readSavedPlayer());
+  const [player, setPlayer] = useState<PlayerIdentity | null>(
+    () => readActiveDevicePlayer() ?? readSavedPlayer()
+  );
   const [nameInput, setNameInput] = useState('');
-  const [editingName, setEditingName] = useState(() => readSavedPlayer() === null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [needsPassword, setNeedsPassword] = useState(false);
+  const [editingName, setEditingName] = useState(
+    () => (readActiveDevicePlayer() ?? readSavedPlayer()) === null
+  );
   const [registering, setRegistering] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [welcomeBackName, setWelcomeBackName] = useState<string | null>(null);
+
+  // Protect existing device profile with a recovery password
+  const [protectOpen, setProtectOpen] = useState(false);
+  const [protectPassword, setProtectPassword] = useState('');
+  const [protectSaving, setProtectSaving] = useState(false);
+  const [protectMessage, setProtectMessage] = useState<{
+    tone: 'ok' | 'error';
+    text: string;
+  } | null>(null);
 
   // Global leaderboard modal state
   const [boardOpen, setBoardOpen] = useState(false);
@@ -205,8 +225,35 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    engineRef.current?.setAllowStart(player !== null && !editingName);
-  }, [player, editingName]);
+    engineRef.current?.setAllowStart(player !== null && !editingName && !protectOpen);
+  }, [player, editingName, protectOpen]);
+
+  // Recover saved profiles from IndexedDB/cookie backup if localStorage was wiped on update
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateDevicePlayers().then(({ active, list }) => {
+      if (cancelled) return;
+      if (list.length > 0) setSavedPlayers(list);
+      if (active) {
+        setPlayer((prev) => prev ?? active);
+        setEditingName((prev) => (prev && active ? false : prev));
+        if (!active.hasPassword) {
+          void checkPlayerHasPassword(active.playerKey).then((hasPw) => {
+            if (!cancelled && hasPw) {
+              const updated = { ...active, hasPassword: true };
+              setSavedPlayers(rememberDevicePlayer(updated));
+              setPlayer((prev) =>
+                prev?.playerKey === active.playerKey ? updated : prev
+              );
+            }
+          });
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadLeaderboard = useCallback(async (scope: LeaderboardScope) => {
     setBoardLoading(true);
@@ -287,8 +334,11 @@ export default function App() {
     setWelcomeBackName(null);
     setRegistering(true);
     try {
-      const res = await registerPlayerName(nameInput);
+      const res = await registerPlayerName(nameInput, passwordInput);
       if (res.status !== 'ok') {
+        setNeedsPassword(
+          res.status === 'needs_password' || res.status === 'wrong_password'
+        );
         setNameError(res.error);
         return;
       }
@@ -297,12 +347,41 @@ export default function App() {
       savePlayer(res.player);
       setWelcomeBackName(res.returning ? res.player.displayName : null);
       setEditingName(false);
+      setNeedsPassword(false);
       setNameInput('');
+      setPasswordInput('');
       engineRef.current?.startGame();
     } catch {
       setNameError('Errore di connessione. Riprova.');
     } finally {
       setRegistering(false);
+    }
+  };
+
+  const handleSaveProtectPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!player || protectSaving) return;
+    setProtectMessage(null);
+    setProtectSaving(true);
+    try {
+      const res = await protectPlayerWithPassword(player, protectPassword);
+      if (!res.ok) {
+        setProtectMessage({ tone: 'error', text: res.error });
+        return;
+      }
+      setSavedPlayers(rememberDevicePlayer(res.player));
+      setPlayer(res.player);
+      setProtectPassword('');
+      setProtectMessage({
+        tone: 'ok',
+        text: 'Password salvata! Ora puoi rientrare anche da altri dispositivi o dalla Home.',
+      });
+      setTimeout(() => {
+        setProtectOpen(false);
+        setProtectMessage(null);
+      }, 1500);
+    } finally {
+      setProtectSaving(false);
     }
   };
 
@@ -312,8 +391,11 @@ export default function App() {
     savePlayer(selected);
     setNameError(null);
     setNameInput('');
+    setPasswordInput('');
+    setNeedsPassword(false);
     setWelcomeBackName(selected.displayName);
     setEditingName(false);
+    setProtectOpen(false);
   };
 
   const handleStart = () => {
@@ -327,7 +409,10 @@ export default function App() {
   const handleChangeName = () => {
     setNameError(null);
     setNameInput('');
+    setPasswordInput('');
+    setNeedsPassword(false);
     setWelcomeBackName(null);
+    setProtectOpen(false);
     setEditingName(true);
   };
 
@@ -546,11 +631,12 @@ export default function App() {
           className="fixed inset-0 z-20 flex flex-col items-center justify-center overflow-y-auto px-5 py-16 sm:px-6"
           style={{ touchAction: 'pan-y' }}
         >
-          {/* Top-right quiet leaderboard & audio controls */}
+          {/* Top-right quiet install, leaderboard & audio controls */}
           <div
             className="fixed right-4 sm:right-7 flex items-center gap-2"
             style={{ top: 'max(0.9rem, env(safe-area-inset-top))' }}
           >
+            <PWAInstallButton />
             <button
               type="button"
               onClick={handleOpenLeaderboard}
@@ -622,11 +708,13 @@ export default function App() {
                     onChange={(e) => {
                       setNameInput(e.target.value);
                       if (nameError) setNameError(null);
+                      if (needsPassword) setNeedsPassword(false);
                     }}
                     placeholder={
                       savedPlayers.length > 0 ? 'Nuovo nome o già tuo' : 'Inserisci il tuo nome'
                     }
                     aria-label="Nome giocatore"
+                    autoComplete="username"
                     maxLength={20}
                     autoFocus
                     disabled={registering}
@@ -641,13 +729,34 @@ export default function App() {
                   </button>
                 </div>
 
+                <input
+                  type="password"
+                  value={passwordInput}
+                  onChange={(e) => {
+                    setPasswordInput(e.target.value);
+                    if (nameError) setNameError(null);
+                  }}
+                  placeholder={
+                    needsPassword
+                      ? 'Inserisci la password del profilo'
+                      : 'Password opzionale (recupero su Home/altri dispositivi)'
+                  }
+                  aria-label="Password di recupero opzionale"
+                  autoComplete={needsPassword ? 'current-password' : 'new-password'}
+                  maxLength={40}
+                  disabled={registering}
+                  className={`h-11 w-full rounded-lg border bg-[#121720]/85 px-4 text-base sm:text-sm text-[#F4F1EA] placeholder:text-[#8E897E] focus:border-[#F59E0B] focus:outline-none focus:ring-2 focus:ring-[#F59E0B]/40 disabled:opacity-60 ${
+                    needsPassword ? 'border-[#F59E0B]/70' : 'border-white/14'
+                  }`}
+                />
+
                 {nameError ? (
                   <p className="text-xs font-medium text-[#F87171]" role="alert">
                     {nameError}
                   </p>
                 ) : (
                   <p className="text-xs text-[#8E897E]">
-                    Il dispositivo ricorda i tuoi nomi: non serve registrarli ogni volta.
+                    Con una password puoi recuperare il tuo nome anche dopo aggiornamenti o su un altro dispositivo.
                   </p>
                 )}
 
@@ -656,6 +765,8 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setEditingName(false);
+                      setNeedsPassword(false);
+                      setPasswordInput('');
                       setNameError(null);
                     }}
                     className="mt-1 text-xs text-[#9C968A] underline-offset-4 hover:text-[#F4F1EA] hover:underline cursor-pointer"
@@ -687,7 +798,62 @@ export default function App() {
                   >
                     {savedPlayers.length > 1 ? 'Cambia profilo' : 'Nuovo / Cambia nome'}
                   </button>
+                  {!player.hasPassword && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProtectOpen((v) => !v);
+                          setProtectMessage(null);
+                        }}
+                        className="text-[#C7C2B8] underline-offset-4 hover:text-[#F4F1EA] hover:underline cursor-pointer"
+                      >
+                        Imposta password
+                      </button>
+                    </>
+                  )}
                 </div>
+
+                {protectOpen && !player.hasPassword && (
+                  <form
+                    onSubmit={handleSaveProtectPassword}
+                    className="mt-1 flex w-full max-w-xs flex-col items-center gap-2 rounded-lg border border-white/12 bg-[#121720]/90 p-3"
+                  >
+                    <div className="flex w-full gap-2">
+                      <input
+                        type="password"
+                        value={protectPassword}
+                        onChange={(e) => {
+                          setProtectPassword(e.target.value);
+                          setProtectMessage(null);
+                        }}
+                        placeholder="Password (min 4 caratteri)"
+                        aria-label="Nuova password di recupero"
+                        autoComplete="new-password"
+                        maxLength={40}
+                        disabled={protectSaving}
+                        className="h-10 min-w-0 flex-1 rounded-lg border border-white/16 bg-[#0B0E14] px-3 text-base sm:text-xs text-[#F4F1EA] placeholder:text-[#8E897E] focus:border-[#F59E0B] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={protectSaving}
+                        className="h-10 rounded-lg bg-[#F59E0B] px-3.5 text-xs font-semibold text-[#0B0E14] hover:bg-[#FBBF24] cursor-pointer whitespace-nowrap"
+                      >
+                        {protectSaving ? '...' : 'Salva'}
+                      </button>
+                    </div>
+                    {protectMessage && (
+                      <p
+                        className={`text-[11px] ${
+                          protectMessage.tone === 'ok' ? 'text-[#34D399]' : 'text-[#F87171]'
+                        }`}
+                      >
+                        {protectMessage.text}
+                      </p>
+                    )}
+                  </form>
+                )}
               </div>
             )}
 

@@ -42,6 +42,22 @@ interface Crater {
   r: number;
 }
 
+interface MeteorGlow {
+  color: string;
+  haloColor: string;
+  coreTint: string;
+  pulsePhase: number;
+}
+
+const METEOR_GLOW_PALETTE: ReadonlyArray<Omit<MeteorGlow, 'pulsePhase'>> = [
+  { color: '#F59E0B', haloColor: 'rgba(245, 158, 11, 0.36)', coreTint: 'rgba(253, 230, 138, 0.28)' },
+  { color: '#38BDF8', haloColor: 'rgba(56, 189, 248, 0.34)', coreTint: 'rgba(186, 230, 253, 0.28)' },
+  { color: '#A78BFA', haloColor: 'rgba(167, 139, 250, 0.34)', coreTint: 'rgba(221, 214, 254, 0.26)' },
+  { color: '#34D399', haloColor: 'rgba(52, 211, 153, 0.32)', coreTint: 'rgba(167, 243, 208, 0.26)' },
+  { color: '#FBBF24', haloColor: 'rgba(251, 191, 36, 0.36)', coreTint: 'rgba(254, 243, 199, 0.28)' },
+  { color: '#FB7185', haloColor: 'rgba(251, 113, 133, 0.32)', coreTint: 'rgba(254, 205, 211, 0.26)' },
+];
+
 interface Meteor {
   id: number;
   tier: MeteorSize;
@@ -62,6 +78,7 @@ interface Meteor {
   squash: number;
   warningActive: boolean;
   fromSplit: boolean;
+  glow: MeteorGlow | null;
 }
 
 interface CelestialEntity {
@@ -1242,6 +1259,11 @@ export class MeteoraEngine {
       });
     }
 
+    const hasRandomGlow = Math.random() < 0.38;
+    const glowPreset = hasRandomGlow
+      ? METEOR_GLOW_PALETTE[Math.floor(Math.random() * METEOR_GLOW_PALETTE.length)]
+      : null;
+
     return {
       id: this.nextEntityId++,
       tier,
@@ -1264,6 +1286,12 @@ export class MeteoraEngine {
       squash: 1,
       warningActive: false,
       fromSplit,
+      glow: glowPreset
+        ? {
+            ...glowPreset,
+            pulsePhase: Math.random() * Math.PI * 2,
+          }
+        : null,
     };
   }
 
@@ -1545,7 +1573,7 @@ export class MeteoraEngine {
       y: m.y,
       radius: m.radius * 0.45,
       maxRadius: m.radius * (m.tier === 'piccolo' ? 2.8 : 2.1),
-      color: m.tier === 'piccolo' ? '#FBBF24' : cfg.rimHighlight,
+      color: m.glow ? m.glow.color : m.tier === 'piccolo' ? '#FBBF24' : cfg.rimHighlight,
       lineWidth: m.tier === 'colosso' ? 3 : 2,
       life: m.tier === 'colosso' ? 0.36 : 0.24,
       maxLife: m.tier === 'colosso' ? 0.36 : 0.24,
@@ -1563,7 +1591,9 @@ export class MeteoraEngine {
         vy: Math.sin(ang) * spd + m.vy * 0.35,
         size: isShard ? 3.5 + Math.random() * 4.5 : 1.8 + Math.random() * 2.8,
         color: isSpark
-          ? m.tier === 'piccolo'
+          ? m.glow
+            ? m.glow.color
+            : m.tier === 'piccolo'
             ? '#FDE68A'
             : '#F59E0B'
           : i % 2 === 0
@@ -2006,6 +2036,31 @@ export class MeteoraEngine {
 
     ctx.save();
     ctx.translate(m.x, m.y);
+
+    // Soft outer cosmic aura on randomly glowing meteors (fast radial gradient, zero shadowBlur lag)
+    if (m.glow && !isBreaching) {
+      const pulse = 0.88 + Math.sin(this.titleClock * 3.1 + m.glow.pulsePhase) * 0.14;
+      const auraR = m.radius * 2.05 * pulse;
+      const aura = ctx.createRadialGradient(0, 0, m.radius * 0.4, 0, 0, auraR);
+      aura.addColorStop(0, m.glow.haloColor);
+      aura.addColorStop(0.55, m.glow.coreTint);
+      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (!isBreaching) {
+      // Subtle starlight lift on regular meteors so every rock reads crisply against deep space
+      const subtleR = m.radius * 1.48;
+      const subtle = ctx.createRadialGradient(0, 0, m.radius * 0.55, 0, 0, subtleR);
+      subtle.addColorStop(0, 'rgba(244, 241, 234, 0.09)');
+      subtle.addColorStop(1, 'rgba(244, 241, 234, 0)');
+      ctx.fillStyle = subtle;
+      ctx.beginPath();
+      ctx.arc(0, 0, subtleR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.rotate(m.rotation);
     ctx.scale(m.squash, 2 - m.squash);
 
@@ -2021,7 +2076,7 @@ export class MeteoraEngine {
     const grad = ctx.createRadialGradient(
       -m.radius * 0.35,
       -m.radius * 0.35,
-      m.radius * 0.1,
+      m.radius * 0.08,
       0,
       0,
       m.radius * 1.15
@@ -2035,16 +2090,17 @@ export class MeteoraEngine {
       grad.addColorStop(0.6, '#F59E0B');
       grad.addColorStop(1, cfg.fillBase);
     } else {
-      grad.addColorStop(0, cfg.rimHighlight);
-      grad.addColorStop(0.32, cfg.fillBase);
+      grad.addColorStop(0, m.glow ? m.glow.color : '#D8D2C6');
+      grad.addColorStop(0.24, cfg.rimHighlight);
+      grad.addColorStop(0.55, cfg.fillBase);
       grad.addColorStop(1, cfg.fillShade);
     }
     ctx.fillStyle = grad;
     ctx.fill();
 
-    if (m.tier === 'piccolo' && this.state === 'PLAYING') {
-      ctx.shadowColor = 'rgba(245, 158, 11, 0.55)';
-      ctx.shadowBlur = 10;
+    if ((m.tier === 'piccolo' || m.glow) && !isBreaching && this.state === 'PLAYING') {
+      ctx.shadowColor = m.glow ? m.glow.color : 'rgba(245, 158, 11, 0.55)';
+      ctx.shadowBlur = m.glow ? 11 : 9;
     }
 
     ctx.strokeStyle = isBreaching
@@ -2053,8 +2109,10 @@ export class MeteoraEngine {
       ? '#FEF3C7'
       : m.warningActive
       ? '#EF4444'
+      : m.glow
+      ? m.glow.color
       : cfg.stroke;
-    ctx.lineWidth = m.tier === 'piccolo' ? 1.8 : 1.5;
+    ctx.lineWidth = m.glow ? 2 : m.tier === 'piccolo' ? 1.8 : 1.5;
     ctx.stroke();
     ctx.shadowBlur = 0;
 
