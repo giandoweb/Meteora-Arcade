@@ -5,6 +5,7 @@ export type GameState =
   | 'PLAYING'
   | 'PAUSED'
   | 'LEVEL_COMPLETE'
+  | 'LIFE_LOST'
   | 'GAME_OVER';
 
 export type MeteorSize = 'colosso' | 'grande' | 'medio' | 'piccolo';

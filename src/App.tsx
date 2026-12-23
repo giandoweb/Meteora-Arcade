@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw, Trophy, Volume2, VolumeX } from 'lucide-react';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { LevelCompleteModal } from './components/LevelCompleteModal';
+import { LifeLostModal } from './components/LifeLostModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { TitleLockup } from './components/TitleLockup';
 import { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
@@ -417,6 +418,7 @@ export default function App() {
   };
 
   const handleContinueNextLevel = () => engineRef.current?.advanceToNextLevel();
+  const handleResumeAfterLifeLost = () => engineRef.current?.resumeAfterLifeLost();
   const handlePause = () => engineRef.current?.pauseGame();
   const handleResume = () => engineRef.current?.resumeGame();
   const handleMenu = () => engineRef.current?.returnToMenu();
@@ -425,6 +427,7 @@ export default function App() {
   const isPlaying = hud.state === 'PLAYING';
   const isPaused = hud.state === 'PAUSED';
   const isLevelComplete = hud.state === 'LEVEL_COMPLETE';
+  const isLifeLost = hud.state === 'LIFE_LOST';
   const isGameOver = hud.state === 'GAME_OVER';
   const isTitle = hud.state === 'TITLE_MENU';
 
@@ -465,8 +468,8 @@ export default function App() {
         />
       </div>
 
-      {/* Active Playing / Paused / Inter-level Minimal Perimeter HUD */}
-      {(isPlaying || isPaused || isLevelComplete) && (
+      {/* Active Playing / Paused / Inter-level / Life-Lost Minimal Perimeter HUD */}
+      {(isPlaying || isPaused || isLevelComplete || isLifeLost) && (
         <header
           className="pointer-events-none fixed inset-x-0 top-0 z-10 flex items-start justify-between px-4 sm:px-7"
           style={{ paddingTop: 'max(0.9rem, env(safe-area-inset-top))' }}
@@ -947,6 +950,17 @@ export default function App() {
         lives={hud.lives}
         nextSpeed={hud.nextLevelSpeed}
         onContinue={handleContinueNextLevel}
+      />
+
+      {/* Life Lost Pause Modal (same level, cleared screen) */}
+      <LifeLostModal
+        open={isLifeLost}
+        level={hud.level}
+        destination={hud.currentDestination}
+        lives={hud.lives}
+        score={hud.score}
+        timeRemainingLabel={formatDuration(hud.levelTimeRemainingSec)}
+        onContinue={handleResumeAfterLifeLost}
       />
 
       {/* Game Over Modal */}

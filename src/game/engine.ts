@@ -204,6 +204,7 @@ export class MeteoraEngine {
   private justReachedBody: CelestialBodyDef | null = null;
   private levelRewardedLife = false;
   private levelCompleteLockedUntil = 0;
+  private lifeLostLockedUntil = 0;
 
   private levelBanner: string | null = null;
   private levelBannerTone: 'amber' | 'bonus' = 'amber';
@@ -411,6 +412,42 @@ export class MeteoraEngine {
     this.emitHud();
   }
 
+  public resumeAfterLifeLost(): void {
+    if (this.state !== 'LIFE_LOST') return;
+    this.sound.unlock();
+
+    // Keep same level, score, lives, and remaining time; clear the playfield so meteors start from the top
+    this.meteors = [];
+    this.celestials = [];
+    this.bullets = [];
+    this.bonusSun = null;
+    this.dangerActive = false;
+    this.tripleCannonTimer = 0;
+    this.lineFlash = 0;
+    this.hitstopTimer = 0;
+    this.shakeMag = 0;
+    this.fireCooldown = 0;
+    this.fireBuffer = 0;
+    this.shipX = this.width / 2;
+    this.shipVx = 0;
+    this.shipTilt = 0;
+    this.spawnTimer = 0.65;
+    this.celestialSpawnTimer = this.level >= 2 ? 4.2 : 6;
+    this.speedMultiplier = this.computeTargetSpeed(
+      this.level,
+      Math.min(1, this.levelElapsedSec / LEVEL_DURATION_SEC)
+    );
+
+    this.levelBanner = `Livello ${this.level} · Ripresa`;
+    this.levelBannerTone = 'amber';
+    this.levelBannerTimer = 2.0;
+
+    this.clearInputs();
+    this.state = 'PLAYING';
+    this.lastTime = performance.now();
+    this.emitHud();
+  }
+
   public returnToMenu(): void {
     this.clearInputs();
     this.resetRun();
@@ -603,6 +640,16 @@ export class MeteoraEngine {
       return;
     }
 
+    if (this.state === 'LIFE_LOST') {
+      if (
+        (code === 'Enter' || code === 'Space') &&
+        performance.now() >= this.lifeLostLockedUntil
+      ) {
+        this.resumeAfterLifeLost();
+      }
+      return;
+    }
+
     if (this.state === 'TITLE_MENU') {
       if (
         this.allowStart &&
@@ -722,7 +769,9 @@ export class MeteoraEngine {
         ? this.breachImpact
           ? 0.25
           : 1 + (this.speedMultiplier - 1) * 0.65
-        : this.state === 'TITLE_MENU' || this.state === 'LEVEL_COMPLETE'
+        : this.state === 'TITLE_MENU' ||
+          this.state === 'LEVEL_COMPLETE' ||
+          this.state === 'LIFE_LOST'
         ? 0.35
         : 0;
 
@@ -744,6 +793,7 @@ export class MeteoraEngine {
     if (
       this.state === 'PAUSED' ||
       this.state === 'LEVEL_COMPLETE' ||
+      this.state === 'LIFE_LOST' ||
       this.state === 'GAME_OVER'
     ) {
       this.updateParticles(dt * 0.35);
@@ -762,8 +812,13 @@ export class MeteoraEngine {
 
       if (this.breachImpact.timer <= 0) {
         this.breachImpact = null;
-        this.state = 'GAME_OVER';
-        this.gameOverLockedUntil = performance.now() + 450;
+        if (this.lives <= 0) {
+          this.state = 'GAME_OVER';
+          this.gameOverLockedUntil = performance.now() + 450;
+        } else {
+          this.state = 'LIFE_LOST';
+          this.lifeLostLockedUntil = performance.now() + 450;
+        }
         this.clearInputs();
         this.emitHud();
       }
@@ -1697,14 +1752,14 @@ export class MeteoraEngine {
     }
 
     this.sound.playLifeLost();
-    this.shakeMag = 12;
-    this.lifeLostFlashTimer = 0.7;
-
-    if (source === 'meteor') {
-      this.meteors.splice(index, 1);
-    } else {
-      this.celestials.splice(index, 1);
-    }
+    this.shakeMag = 14;
+    this.lifeLostFlashTimer = 0.8;
+    this.breachImpact = {
+      x,
+      y: this.dangerY,
+      meteorId: id,
+      timer: 0.44,
+    };
 
     this.popups.push({
       x: Math.max(54, Math.min(this.width - 54, x)),
@@ -1718,7 +1773,8 @@ export class MeteoraEngine {
     });
 
     this.emitHud();
-    return false;
+    // Return true to immediately halt checking further breaches on this frame
+    return true;
   }
 
   private spawnParticle(cfg: {
